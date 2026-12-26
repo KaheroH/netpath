@@ -4,9 +4,11 @@
 //! - Flows: flows › the selected flow's trail › the selected stage's entry.
 //! - Map: the topology (processes › devices › next hops › remotes) › the selected node › its flows.
 //! - Tables: the kernel's tables › one table's entries › the selected entry's fields.
+//! - Packets: capture scopes (all, no socket, each flow) › the scope's packets › one packet's
+//!   layers and bytes.
 //!
 //! From 150 columns all three panes show; from 100, the focused pane and its neighbour; below
-//! that, one pane at a time, with h/l (or Enter/Esc) one key away. `--layout` overrides.
+//! that, one pane at a time, with h/i (or Enter/Esc) one key away. `--layout` overrides.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -23,8 +25,9 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    app::{App, Dir, InputKind, Profile, Screen},
-    collect::{Flow, FlowId},
+    app::{App, Dir, InputKind, Profile, Scope, Screen},
+    capture::{self, Packet},
+    collect::{Flow, FlowId, World},
     model::{ifname, Names, RouteKind},
     procfs::{Caps, Proc},
     sockets::Sock,
@@ -131,6 +134,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Screen::Flows => draw_flows(f, body, app),
             Screen::Map => draw_map(f, body, app),
             Screen::Tables => draw_tables(f, body, app),
+            Screen::Packets => draw_packets(f, body, app),
         }
     }
     draw_footer(f, footer, app);
@@ -150,8 +154,20 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             let k = app.table_kinds();
             format!("Tables › {}", k.get(app.kind_cur.pos).map(|x| x.1.clone()).unwrap_or_default())
         }
+        Screen::Packets => "Packets".into(),
     };
     spans.push(Span::raw(crumb));
+    if let Ok(g) = app.capture.ring.lock() {
+        spans.push(sep());
+        let (text, c) = if g.running {
+            (format!("capture on  {} seen  {} held of {}  kernel drops {}", g.seen, g.packets.len(), g.cap, g.kernel_drops), p::ok())
+        } else if let Some(e) = &g.error {
+            (format!("capture off: {e}"), p::warn())
+        } else {
+            (format!("capture off  {} held", g.packets.len()), p::subtle())
+        };
+        spans.push(Span::styled(text, Style::new().fg(c)));
+    }
     if let Some(w) = &app.world {
         spans.push(sep());
         let age = w.snap.taken.elapsed().map(|d| d.as_secs()).unwrap_or(0);
@@ -163,7 +179,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     spans.push(sep());
-    for (k, s, n) in [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables")] {
+    for (k, s, n) in [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets")] {
         let st = if app.screen == s { Style::new().fg(p::bg()).bg(p::accent()) } else { Style::new().fg(p::subtle()) };
         spans.push(Span::styled(format!(" {k} {n} "), st));
     }
@@ -185,7 +201,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     }
     let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(p::bg()).bg(p::subtle()));
     let lbl = |t: &str| Span::raw(format!(" {t}  "));
-    let mut spans = vec![key("hjkl"), lbl("move"), key("⏎/Esc"), lbl("in/out")];
+    let mut spans = vec![key("hnei"), lbl("move"), key("⏎/Esc"), lbl("in/out")];
     match app.screen {
         Screen::Flows => {
             spans.extend([key("t"), lbl("trace dst"), key("/"), lbl(if app.filter.is_empty() { "filter" } else { "filter*" })]);
@@ -197,8 +213,15 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
         Screen::Map => spans.extend([key("Tab"), lbl("pane"), key("x"), lbl(if app.map_all_edges { "edges:all" } else { "edges:selected" })]),
         Screen::Tables => {}
+        Screen::Packets => {
+            spans.extend([key("w"), lbl("write pcap"), key("C"), lbl("clear")]);
+            if !app.pkt_follow {
+                spans.extend([key("G"), lbl("follow newest")]);
+            }
+        }
     }
-    spans.extend([key("r"), lbl("re-read"), key("q"), lbl("quit")]);
+    let running = app.capture.running();
+    spans.extend([key("c"), lbl(if running { "capture:on" } else { "capture:off" }), key("r"), lbl("re-read"), key("q"), lbl("quit")]);
     let status = app.notice.clone().map(|n| (n, p::warn())).or_else(|| {
         app.status.get().map(|s| (format!("{} {} {}", s.at.format("%H:%M:%S"), s.level, s.text), if s.level == tracing::Level::ERROR { p::error() } else { p::warn() }))
     });
@@ -409,6 +432,44 @@ fn draw_rates(buf: &mut Buffer, area: Rect, la: &str, lb: &str, s: &std::collect
         buf.set_string(l.x, l.y + 1, format!("      max {}/s", human_bytes(peak)), Style::new().fg(p::subtle()));
         Sparkline::default().data(&data).style(Style::new().fg(color)).render(sp, buf);
     }
+}
+
+/// Where conntrack sits in the trail: the entry tracking the socket's connection, as
+/// ctnetlink reports it, or why there is none.
+pub fn conntrack_stage(fl: &Flow, w: &World, dir: Dir) -> Stage {
+    let hook = match dir {
+        Dir::Out => "NF_INET_LOCAL_OUT, then NF_INET_POST_ROUTING (SNAT)",
+        Dir::In => "NF_INET_PRE_ROUTING (DNAT), before the route lookup",
+    };
+    let refs = vec!["conntrack(8)", "net/netfilter/nf_conntrack_core.c", "Documentation/networking/nf_conntrack-sysctl.rst"];
+    let mut st = Stage { kind: "conntrack", title: "conntrack".into(), result: String::new(), mark: Mark::Info, raw: vec![], fields: vec![("hook".into(), hook.into())], refs, subject: Subject::None };
+    let tuple = fl.sock.as_ref().and_then(crate::collect::sock_tuple);
+    match (&w.conntrack, fl.ct) {
+        (Err(why), _) => {
+            st.mark = Mark::Missing;
+            st.result = why.clone();
+        }
+        (Ok(t), Some(i)) if i < t.entries.len() => {
+            let e = &t.entries[i];
+            let mut r = e.tcp_state_name().map(|s| format!("{s} ")).unwrap_or_default();
+            r += &e.status_names().iter().filter(|n| matches!(**n, "SRC_NAT" | "DST_NAT" | "ASSURED" | "OFFLOAD")).copied().collect::<Vec<_>>().join(" ");
+            if e.orig.reversed() != e.reply {
+                r += &format!("  reply {} ≠ original reversed", e.reply.line());
+            }
+            st.result = r.trim().to_string();
+            st.raw = vec![format!("→ {}", e.line())];
+            st.fields.extend(e.fields());
+            st.subject = Subject::Conntrack(e.orig);
+        }
+        (Ok(t), _) => {
+            st.mark = Mark::Missing;
+            st.result = format!("no entry with this tuple in either direction ({} entries)", t.entries.len());
+            if let Some(tu) = tuple {
+                st.fields.push(("looked for".into(), tu.line()));
+            }
+        }
+    }
+    st
 }
 
 /// The socket as the first stage of a trail: the facts sock_diag and /proc give.
@@ -783,6 +844,145 @@ fn draw_node_flows(f: &mut Frame, r: Rect, app: &mut App, g: &MapGraph) {
     }
 }
 
+// ---- Packets --------------------------------------------------------------------------------
+
+fn packet_time(p: &Packet) -> String {
+    chrono::DateTime::<Local>::from(p.at).format("%H:%M:%S%.6f").to_string()
+}
+
+/// tcpdump -i any's line: time, interface, direction, then the decode.
+fn packet_line(p: &Packet, names: &Names) -> String {
+    format!("{} {} {:<3} {}", packet_time(p), ifname(names, p.ifindex), capture::pkttype_name(p.pkttype), capture::decode(p).summary)
+}
+
+fn draw_packets(f: &mut Frame, area: Rect, app: &mut App) {
+    let [a, b, c] = panes(area, app.pkt_focus, app.profile, [26, 46, 28]);
+    let names = app.world.as_ref().map(|w| w.snap.names()).unwrap_or_default();
+    let ring = app.capture.ring.clone();
+    let Ok(g) = ring.lock() else { return };
+    let scopes = app.scopes();
+    app.scope_cur.clamp(scopes.len());
+    let scope = scopes.get(app.scope_cur.pos).copied().unwrap_or(Scope::All);
+    // One pass: every packet's flow, for the counts and for the scope.
+    let mut counts: HashMap<FlowId, usize> = HashMap::new();
+    let mut unmatched = 0usize;
+    let mut picked: Vec<&Packet> = vec![];
+    for p in &g.packets {
+        let fl = app.matcher.flows_of(p);
+        for id in &fl {
+            *counts.entry(*id).or_default() += 1;
+        }
+        if fl.is_empty() {
+            unmatched += 1;
+        }
+        let keep = match scope {
+            Scope::All => true,
+            Scope::Unmatched => fl.is_empty(),
+            Scope::Flow(id) => fl.contains(&id),
+        };
+        if keep {
+            picked.push(p);
+        }
+    }
+    if let Some(r) = a {
+        let blk = block(format!("scopes {}", scopes.len()), app.pkt_focus == 0);
+        let inner = blk.inner(r);
+        blk.render(r, f.buffer_mut());
+        let flows: HashMap<FlowId, &Flow> = app.world.as_ref().map(|w| w.flows.iter().map(|x| (x.id, x)).collect()).unwrap_or_default();
+        let off = app.scope_cur.scroll(scopes.len(), inner.height as usize);
+        let w = inner.width as usize;
+        for (i, sc) in scopes.iter().enumerate().skip(off).take(inner.height as usize) {
+            let y = inner.y + (i - off) as u16;
+            let (label, n, fg) = match sc {
+                Scope::All => ("all packets".to_string(), g.packets.len(), p::fg_bright()),
+                Scope::Unmatched => ("no socket".to_string(), unmatched, p::fg_bright()),
+                Scope::Flow(id) => (flows.get(id).map(|x| short_flow(x, &names)).unwrap_or_default(), counts.get(id).copied().unwrap_or(0), if counts.contains_key(id) { p::fg() } else { p::muted() }),
+            };
+            let n = format!(" {n}");
+            let mut st = Style::new().fg(fg);
+            if i == app.scope_cur.pos {
+                st = st.bg(p::selection());
+            }
+            f.buffer_mut().set_string(inner.x, y, format!("{}{n}", pad(&label, w.saturating_sub(n.len()))), st);
+        }
+    }
+    // Follow the newest packet, or stay on the selected one as the ring moves.
+    let pos = match (app.pkt_follow, app.pkt_sel) {
+        (false, Some(n)) => picked.binary_search_by_key(&n, |p| p.n).unwrap_or_else(|i| i.min(picked.len().saturating_sub(1))),
+        _ => picked.len().saturating_sub(1),
+    };
+    app.pkt_cur.pos = pos;
+    if let Some(r) = b {
+        let follow = if app.pkt_follow { "  following" } else { "" };
+        let blk = block(format!("packets {}{follow}", picked.len()), app.pkt_focus == 1);
+        let inner = blk.inner(r);
+        blk.render(r, f.buffer_mut());
+        let off = app.pkt_cur.scroll(picked.len(), inner.height as usize);
+        for (i, pk) in picked.iter().enumerate().skip(off).take(inner.height as usize) {
+            let y = inner.y + (i - off) as u16;
+            let fg = match pk.pkttype {
+                4 => p::info(),
+                0 => p::fg(),
+                _ => p::subtle(),
+            };
+            let mut st = Style::new().fg(fg);
+            if i == app.pkt_cur.pos {
+                st = st.bg(p::selection());
+            }
+            f.buffer_mut().set_string(inner.x, y, pad(&packet_line(pk, &names), inner.width as usize), st);
+        }
+        if picked.is_empty() {
+            let msg = if g.running { "no packets in this scope yet" } else { "capture is off: c starts it on every interface" };
+            f.buffer_mut().set_string(inner.x, inner.y, trunc(msg, inner.width as usize), Style::new().fg(p::muted()));
+        }
+    }
+    if let Some(r) = c {
+        let pk = picked.get(app.pkt_cur.pos).copied();
+        let blk = block(pk.map(|x| format!("packet #{}", x.n)).unwrap_or_else(|| "packet".into()), app.pkt_focus == 2);
+        let inner = blk.inner(r);
+        blk.render(r, f.buffer_mut());
+        let Some(pk) = pk else { return };
+        let d = capture::decode(pk);
+        let colors = [p::info(), p::accent(), p::ok(), p::warn(), p::highlight()];
+        let mut lines = vec![Line::styled(d.summary.clone(), Style::new().fg(p::fg_bright())), Line::raw("")];
+        let owners = app.matcher.flows_of(pk);
+        lines.extend(kv_lines(&[
+            ("time".into(), chrono::DateTime::<Local>::from(pk.at).format("%Y-%m-%d %H:%M:%S%.9f").to_string()),
+            ("interface".into(), format!("{} (ifindex {})", ifname(&names, pk.ifindex), pk.ifindex)),
+            ("direction".into(), capture::pkttype_long(pk.pkttype).into()),
+            ("captured".into(), format!("{} of {} bytes", pk.data.len(), pk.len)),
+            (
+                "flows".into(),
+                if owners.is_empty() {
+                    "none".into()
+                } else {
+                    owners.iter().filter_map(|id| app.world.as_ref()?.flows.iter().find(|x| x.id == *id)).map(|x| short_flow(x, &names)).collect::<Vec<_>>().join("; ")
+                },
+            ),
+        ]));
+        for (i, l) in d.layers.iter().enumerate() {
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!("{}  bytes {}..{}", l.name, l.span.0, l.span.1), Style::new().fg(colors[i % colors.len()]).add_modifier(Modifier::BOLD)));
+            lines.extend(kv_lines(&l.fields));
+        }
+        lines.push(Line::raw(""));
+        // Raw form: the captured bytes, coloured by the layer they belong to.
+        for (row, chunk) in pk.data.chunks(16).enumerate() {
+            let mut spans = vec![Span::styled(format!("{:04x}  ", row * 16), Style::new().fg(p::subtle()))];
+            for (j, byte) in chunk.iter().enumerate() {
+                let at = row * 16 + j;
+                let li = d.layers.iter().position(|l| at >= l.span.0 && at < l.span.1);
+                let c = li.map(|i| colors[i % colors.len()]).unwrap_or(p::muted());
+                spans.push(Span::styled(format!("{byte:02x} "), Style::new().fg(c)));
+            }
+            lines.push(Line::from(spans));
+        }
+        let max = lines.len().saturating_sub(1);
+        app.pkt_detail_cur.pos = app.pkt_detail_cur.pos.min(max);
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.pkt_detail_cur.pos as u16, 0)).style(base()).render(inner, f.buffer_mut());
+    }
+}
+
 // ---- Tables ---------------------------------------------------------------------------------
 
 fn draw_tables(f: &mut Frame, area: Rect, app: &mut App) {
@@ -874,7 +1074,7 @@ mod tests {
                 congestion: Some("cubic".into()),
                 tcp: None,
             };
-            Flow { id: FlowId::Sock(cookie), label: None, sock: Some(sock), proc_: None, out: Some(Arc::new(evaluate(&s, &q))), inb: None }
+            Flow { id: FlowId::Sock(cookie), label: None, sock: Some(sock), proc_: None, out: Some(Arc::new(evaluate(&s, &q))), inb: None, ct: None }
         };
         World {
             flows: vec![mk(1, "1.1.1.1", 443), mk(2, "100.100.100.100", 53), mk(3, "192.168.1.161", 22)],
@@ -885,6 +1085,7 @@ mod tests {
             taken: SystemTime::now(),
             cycle_ms: 1.0,
             link_stats: Default::default(),
+            conntrack: Err("ctnetlink refused: EPERM (it needs cap_net_admin)".into()),
         }
     }
 
@@ -904,12 +1105,12 @@ mod tests {
     fn every_screen_renders_at_every_size() {
         let (tx, _rx) = std::sync::mpsc::channel();
         let (_layer, flow) = flowmap::layer(&topology());
-        let mut app = App::new(tx, StatusSink::default(), flow, Profile::Auto);
+        let mut app = App::new(tx, StatusSink::default(), flow, Profile::Auto, 100);
         app.on_msg(Msg::World(Arc::new(world())));
         for (w, h) in [(60, 12), (120, 30), (200, 50)] {
-            for scr in ['1', '2', '3'] {
+            for scr in ['1', '2', '3', '4'] {
                 key(&mut app, scr);
-                for k in ['j', 'l', 'j', 'l', 'k', 'h'] {
+                for k in ['n', 'i', 'n', 'i', 'e', 'h'] {
                     key(&mut app, k);
                     let out = screen(&mut app, w, h);
                     assert!(out.contains("netpath"), "{w}x{h} screen {scr} lost its header");
@@ -917,6 +1118,9 @@ mod tests {
             }
         }
         key(&mut app, '1');
+        for k in ['h', 'h', 'g'] {
+            key(&mut app, k);
+        }
         let out = screen(&mut app, 200, 40);
         println!("{out}");
         for want in ["flows 3", "trail (out)", "rule 5270", "tailscale0", "on-link"] {

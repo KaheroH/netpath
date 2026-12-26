@@ -142,7 +142,7 @@ pub fn init(prefix: &str) -> Result<Telemetry> {
 
 /// netpath's components, left to right in the direction data flows: the UI sends commands to
 /// the collector, the collector reads the kernel through the API clients, and every span with a
-/// `peer` field (rtnetlink, sock_diag, procfs, theme_file) lands in Kernel.
+/// `peer` field (rtnetlink, sock_diag, ctnetlink, af_packet, procfs, theme_file) lands in Kernel.
 pub fn topology() -> flowmap::Topology {
     flowmap::Topology::new("netpath")
         .column("UI")
@@ -160,5 +160,8 @@ pub fn topology() -> flowmap::Topology {
         .node("sockets", "sock_diag", &["netpath::sockets"])
         // Node ids must differ from peer names: flowmap matches a peer to a node by id.
         .node("proc-reader", "procfs", &["netpath::procfs"])
+        // peer = "ctnetlink" and "af_packet" are the kernel ends of these two.
+        .node("conntrack", "ctnetlink", &["netpath::conntrack"])
+        .node("capture", "packet capture", &["netpath::capture"])
         .externals("Kernel")
 }

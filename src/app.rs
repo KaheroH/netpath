@@ -1,5 +1,6 @@
-//! UI state: three screens of three panes each, all following one selection, plus the
-//! telemetry view. Rendering lives in `ui`; this module owns the cursor, history and keys.
+//! UI state: four screens of three panes each, all following one selection, plus the
+//! telemetry view. Rendering lives in `ui`; this module owns the cursor, history and keys, and
+//! the packet capture (started and stopped from here, on demand).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -11,7 +12,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tracing::{debug, info, instrument};
 
 use crate::{
+    capture::{Capture, Packet},
     collect::{Cmd, Flow, FlowId, Msg, World},
+    conntrack::Tuple,
     model::{Family, Names},
     monitor::{Change, Entry},
     telemetry::{new_trace_id, StatusSink},
@@ -27,6 +30,64 @@ pub enum Screen {
     Flows,
     Map,
     Tables,
+    Packets,
+}
+
+/// A row of the Packets screen's scope pane: everything, packets no socket claims, or a flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Unmatched,
+    Flow(FlowId),
+}
+
+/// Which flows a captured packet belongs to, rebuilt from each World: exact tuples (the
+/// socket's and its conntrack entry's, both directions), then unconnected sockets by protocol
+/// and port. Over loopback both ends of a connection are local sockets, so a packet belongs to
+/// both.
+#[derive(Default)]
+pub struct Matcher {
+    exact: HashMap<Tuple, Vec<FlowId>>,
+    ports: HashMap<(u8, u16), FlowId>,
+    local: BTreeSet<std::net::IpAddr>,
+}
+
+impl Matcher {
+    fn build(w: &World) -> Self {
+        let ct = w.conntrack.as_ref().ok().map(|t| &**t);
+        let mut m = Matcher { local: w.snap.addrs.iter().map(|a| a.prefix.addr.to_canonical()).collect(), ..Default::default() };
+        for f in &w.flows {
+            for t in f.tuples(ct) {
+                for k in [t, t.reversed()] {
+                    let v = m.exact.entry(k).or_default();
+                    if !v.contains(&f.id) {
+                        v.push(f.id);
+                    }
+                }
+            }
+            if let Some(s) = &f.sock
+                && s.remote.is_none()
+            {
+                m.ports.entry((s.proto.number(), s.local.port())).or_insert(f.id);
+            }
+        }
+        m
+    }
+
+    /// Every flow the packet belongs to, sockets in the order the collector listed them.
+    pub fn flows_of(&self, p: &Packet) -> Vec<FlowId> {
+        let Some(t) = p.tuple else { return vec![] };
+        if let Some(f) = self.exact.get(&t) {
+            return f.clone();
+        }
+        let (to_us, from_us) = (self.local.contains(&t.dst), self.local.contains(&t.src));
+        let port = match (to_us, from_us) {
+            (true, _) => t.dport.and_then(|d| self.ports.get(&(t.proto, d))),
+            (_, true) => t.sport.and_then(|s| self.ports.get(&(t.proto, s))),
+            _ => None,
+        };
+        port.copied().into_iter().collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +149,7 @@ pub enum TableKind {
     Routes(Family, u32),
     Neighs(Family),
     Qdiscs,
+    Conntrack,
     Changes,
 }
 
@@ -186,10 +248,22 @@ pub struct App {
     pub kind_cur: Cursor,
     pub entry_cur: Cursor,
     pub fields_cur: Cursor,
+
+    // Packets screen.
+    pub capture: Capture,
+    pub matcher: Matcher,
+    pub pkt_focus: usize,
+    pub scope_cur: Cursor,
+    pub pkt_cur: Cursor,
+    pub pkt_detail_cur: Cursor,
+    /// Keep the newest packet selected as packets arrive.
+    pub pkt_follow: bool,
+    /// The selected packet, by capture number, so it stays put as the ring moves.
+    pub pkt_sel: Option<u64>,
 }
 
 impl App {
-    pub fn new(tx: mpsc::Sender<Cmd>, status: StatusSink, flow: flowmap::Flow, profile: Profile) -> Self {
+    pub fn new(tx: mpsc::Sender<Cmd>, status: StatusSink, flow: flowmap::Flow, profile: Profile, ring: usize) -> Self {
         Self {
             screen: Screen::Flows,
             telemetry: false,
@@ -223,6 +297,14 @@ impl App {
             kind_cur: Cursor::default(),
             entry_cur: Cursor::default(),
             fields_cur: Cursor::default(),
+            capture: Capture::new(ring),
+            matcher: Matcher::default(),
+            pkt_focus: 0,
+            scope_cur: Cursor::default(),
+            pkt_cur: Cursor::default(),
+            pkt_detail_cur: Cursor::default(),
+            pkt_follow: true,
+            pkt_sel: None,
         }
     }
 
@@ -240,6 +322,7 @@ impl App {
         match m {
             Msg::World(w) => {
                 self.hist.record(&w);
+                self.matcher = Matcher::build(&w);
                 let newest_query = w.flows.iter().filter_map(|f| if let FlowId::Query(n) = f.id { Some(n) } else { None }).max();
                 self.world = Some(w);
                 if let (true, Some(n)) = (self.pending_query, newest_query) {
@@ -340,7 +423,88 @@ impl App {
         if let Some(t) = trail {
             v.extend(t.stages.iter().filter(|s| !(self.hide_skipped && s.mark == Mark::Skip)).cloned());
         }
+        // Conntrack runs in netfilter's hooks: on the way out after the route lookup and before
+        // the neighbour and the device (LOCAL_OUT, then POST_ROUTING); on the way in after the
+        // device and before the route lookup (PRE_ROUTING).
+        if f.sock.as_ref().is_some_and(|s| s.remote.is_some()) && trail.is_some() {
+            let st = crate::ui::conntrack_stage(f, w, self.dir);
+            let at = match self.dir {
+                Dir::Out => v.iter().position(|s| matches!(s.kind, "neighbour" | "device" | "deliver" | "kernel")),
+                Dir::In => v.iter().skip(1).position(|s| !matches!(s.kind, "device" | "qdisc")).map(|p| p + 1),
+            };
+            v.insert(at.unwrap_or(v.len()), st);
+        }
         v
+    }
+
+    // ---- Packets ----------------------------------------------------------------------------
+
+    /// The scope pane's rows: everything, packets no socket claims, then the flows in the Flows
+    /// screen's order.
+    pub fn scopes(&self) -> Vec<Scope> {
+        let mut v = vec![Scope::All, Scope::Unmatched];
+        v.extend(self.visible_flows().iter().filter(|f| f.sock.is_some()).map(|f| Scope::Flow(f.id)));
+        v
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scopes().get(self.scope_cur.pos).copied().unwrap_or(Scope::All)
+    }
+
+    pub fn in_scope(&self, scope: Scope, p: &Packet) -> bool {
+        match scope {
+            Scope::All => true,
+            Scope::Unmatched => self.matcher.flows_of(p).is_empty(),
+            Scope::Flow(id) => self.matcher.flows_of(p).contains(&id),
+        }
+    }
+
+    /// Put the scope cursor on the selected flow, as the Packets screen opens.
+    fn scope_to_selection(&mut self) {
+        if let Some(id) = self.selected
+            && let Some(p) = self.scopes().iter().position(|s| *s == Scope::Flow(id))
+        {
+            self.scope_cur.pos = p;
+        }
+    }
+
+    #[instrument(level = "info", skip(self), fields(trace_id = %trace_id))]
+    fn toggle_capture(&mut self, trace_id: String) {
+        if self.capture.running() {
+            self.capture.stop();
+            info!("capture stopped by the user; the ring keeps what it holds");
+        } else {
+            match self.capture.start() {
+                Ok(()) => info!("capture started by the user"),
+                Err(e) => self.notice = Some(e),
+            }
+        }
+    }
+
+    /// Save the packets in scope as a pcap under the state directory.
+    #[instrument(level = "info", skip(self), fields(trace_id = %trace_id, scope = ?self.scope()))]
+    fn write_pcap(&mut self, trace_id: String) {
+        let scope = self.scope();
+        let ring = self.capture.ring.clone();
+        let Ok(g) = ring.lock() else { return };
+        let pk: Vec<&Packet> = g.packets.iter().filter(|p| self.in_scope(scope, p)).collect();
+        if pk.is_empty() {
+            self.notice = Some("no packets in this scope to write".into());
+            return;
+        }
+        let name = match scope {
+            Scope::All => "all".to_string(),
+            Scope::Unmatched => "no-socket".into(),
+            Scope::Flow(FlowId::Sock(c)) => format!("sock-{c}"),
+            Scope::Flow(FlowId::Query(q)) => format!("query-{q}"),
+        };
+        let path = crate::telemetry::log_dir()
+            .with_file_name("captures")
+            .join(format!("{}-{name}.pcap", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        self.notice = Some(match crate::capture::write_pcap(&path, &pk) {
+            Ok(()) => format!("wrote {} packets to {}", pk.len(), path.display()),
+            Err(e) => format!("writing {}: {e}", path.display()),
+        });
     }
 
     pub fn skipped_count(&self) -> usize {
@@ -372,6 +536,7 @@ impl App {
             v.push((TableKind::Neighs(f), format!("neighbours {}", f.name()), s.neighs.iter().filter(|n| n.dst.is_ipv4() == (f == Family::V4)).count()));
         }
         v.push((TableKind::Qdiscs, "qdiscs".into(), s.qdiscs.len()));
+        v.push((TableKind::Conntrack, "conntrack".into(), w.conntrack.as_ref().map(|t| t.entries.len()).unwrap_or(0)));
         v.push((TableKind::Changes, "changes (rtnetlink)".into(), self.changes.len()));
         v
     }
@@ -400,6 +565,10 @@ impl App {
                 .map(|(i, x)| (x.ip_line(&n), x.fields(&n), Subject::Neigh(i)))
                 .collect(),
             TableKind::Qdiscs => s.qdiscs.iter().map(|q| (q.ip_line(&n), q.fields(&n), Subject::None)).collect(),
+            TableKind::Conntrack => match &w.conntrack {
+                Ok(t) => t.entries.iter().map(|e| (e.line(), e.fields(), Subject::Conntrack(e.orig))).collect(),
+                Err(why) => vec![(why.clone(), vec![], Subject::None)],
+            },
             TableKind::Changes => self.changes.iter().map(|c| change_row(c, &n, s)).collect(),
         }
     }
@@ -413,6 +582,7 @@ impl App {
             Subject::Route(i) => w.snap.routes.get(*i).map(|r| TableKind::Routes(r.family, r.table)),
             Subject::Neigh(i) => w.snap.neighs.get(*i).map(|n| TableKind::Neighs(Family::of(n.dst))),
             Subject::Link(_) => Some(TableKind::Links),
+            Subject::Conntrack(_) => Some(TableKind::Conntrack),
             _ => None,
         };
         let Some(kind) = kind else {
@@ -461,12 +631,18 @@ impl App {
             KeyCode::Char('1') => self.screen = Screen::Flows,
             KeyCode::Char('2') => self.screen = Screen::Map,
             KeyCode::Char('3') => self.screen = Screen::Tables,
+            KeyCode::Char('4') => {
+                self.screen = Screen::Packets;
+                self.scope_to_selection();
+            }
             KeyCode::Char('T') => self.telemetry = true,
             KeyCode::Char('r') => self.send(Cmd::Refresh { trace_id }),
+            KeyCode::Char('c') => self.toggle_capture(trace_id),
             _ => match self.screen {
                 Screen::Flows => self.flows_key(key, trace_id),
                 Screen::Map => self.map_key(key),
                 Screen::Tables => self.tables_key(key),
+                Screen::Packets => self.packets_key(key, trace_id),
             },
         }
     }
@@ -512,21 +688,22 @@ impl App {
 
     fn vertical(key: &KeyEvent) -> Option<i64> {
         Some(match key.code {
-            KeyCode::Down | KeyCode::Char('j') => 1,
-            KeyCode::Up | KeyCode::Char('k') => -1,
-            KeyCode::PageDown | KeyCode::Char('J') => 20,
-            KeyCode::PageUp | KeyCode::Char('K') => -20,
+            // Classic Colemak: n down, e up (h and i are left and right).
+            KeyCode::Down | KeyCode::Char('n') => 1,
+            KeyCode::Up | KeyCode::Char('e') => -1,
+            KeyCode::PageDown | KeyCode::Char('N') => 20,
+            KeyCode::PageUp | KeyCode::Char('E') => -20,
             KeyCode::Home | KeyCode::Char('g') => i64::MIN / 2,
             KeyCode::End | KeyCode::Char('G') => i64::MAX / 2,
             _ => return None,
         })
     }
 
-    /// h/l, arrows, Tab, Enter and Esc move the focus between three panes.
+    /// h/i, arrows, Tab, Enter and Esc move the focus between three panes.
     fn horizontal(key: &KeyEvent, focus: &mut usize) -> bool {
         match key.code {
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc | KeyCode::BackTab => *focus = focus.saturating_sub(1),
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Tab => *focus = (*focus + 1).min(2),
+            KeyCode::Right | KeyCode::Char('i') | KeyCode::Enter | KeyCode::Tab => *focus = (*focus + 1).min(2),
             _ => return false,
         }
         true
@@ -602,7 +779,7 @@ impl App {
         if self.map_focus == 0 {
             let to = match key.code {
                 KeyCode::Left | KeyCode::Char('h') => Some(self.map_col.saturating_sub(1)),
-                KeyCode::Right | KeyCode::Char('l') => Some((self.map_col + 1).min(3)),
+                KeyCode::Right | KeyCode::Char('i') => Some((self.map_col + 1).min(3)),
                 _ => None,
             };
             if let Some(to) = to {
@@ -618,7 +795,7 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Tab | KeyCode::Char('i') => self.map_focus = (self.map_focus + 1) % 3,
+            KeyCode::Tab => self.map_focus = (self.map_focus + 1) % 3,
             KeyCode::BackTab => self.map_focus = (self.map_focus + 2) % 3,
             KeyCode::Esc => self.map_focus = self.map_focus.saturating_sub(1),
             KeyCode::Char('x') => self.map_all_edges = !self.map_all_edges,
@@ -657,6 +834,54 @@ impl App {
             return;
         }
         Self::horizontal(&key, &mut self.tables_focus);
+    }
+
+    fn packets_key(&mut self, key: KeyEvent, trace_id: String) {
+        if let Some(d) = Self::vertical(&key) {
+            match self.pkt_focus {
+                0 => {
+                    let scopes = self.scopes();
+                    self.scope_cur.step(d, scopes.len());
+                    if let Some(Scope::Flow(id)) = scopes.get(self.scope_cur.pos) {
+                        self.selected = Some(*id);
+                    }
+                    self.pkt_follow = true;
+                    self.pkt_sel = None;
+                    self.pkt_detail_cur = Cursor::default();
+                }
+                1 => {
+                    let scope = self.scope();
+                    let ring = self.capture.ring.clone();
+                    let Ok(g) = ring.lock() else { return };
+                    let ns: Vec<u64> = g.packets.iter().filter(|p| self.in_scope(scope, p)).map(|p| p.n).collect();
+                    drop(g);
+                    let mut c = self.pkt_cur;
+                    c.pos = self.pkt_sel.and_then(|n| ns.binary_search(&n).ok()).unwrap_or(ns.len().saturating_sub(1));
+                    c.step(d, ns.len());
+                    self.pkt_cur.pos = c.pos;
+                    self.pkt_follow = c.pos + 1 >= ns.len();
+                    self.pkt_sel = if self.pkt_follow { None } else { ns.get(c.pos).copied() };
+                    self.pkt_detail_cur = Cursor::default();
+                }
+                _ => self.pkt_detail_cur.step(d, 10_000),
+            }
+            return;
+        }
+        if Self::horizontal(&key, &mut self.pkt_focus) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('w') => self.write_pcap(trace_id),
+            KeyCode::Char('C') => {
+                if let Ok(mut g) = self.capture.ring.lock() {
+                    g.clear();
+                }
+                self.pkt_sel = None;
+                self.pkt_follow = true;
+                info!(trace_id = %trace_id, "capture ring cleared by the user");
+            }
+            _ => {}
+        }
     }
 }
 

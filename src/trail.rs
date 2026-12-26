@@ -140,6 +140,8 @@ pub enum Subject {
     Neigh(usize),
     Link(u32),
     Socket(u64),
+    /// A conntrack entry, by its original tuple.
+    Conntrack(crate::conntrack::Tuple),
 }
 
 #[derive(Clone, Debug)]
@@ -886,7 +888,7 @@ pub(crate) mod tests {
     /// The tailscale layout on this machine: marked packets skip table 52, everything else
     /// tries it first.
     pub(crate) fn snap() -> Snapshot {
-        let mut fw = |prio, action| {
+        let fw = |prio, action| {
             let mut r = rule(prio, action);
             r.fwmark = Some(0x80000);
             r.fwmask = Some(0xff0000);

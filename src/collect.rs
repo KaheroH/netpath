@@ -1,6 +1,7 @@
 //! The collector thread: owns the kernel sockets, reads the tables, sockets and processes once a
 //! second, and builds every flow's trail. Trails are cached per snapshot generation, so the
-//! kernel is asked about a flow again only after its tables change.
+//! kernel is asked about a flow again only after its tables change. The conntrack table is
+//! dumped every cycle, and each socket gets the entry that tracks it.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,6 +14,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, info_span, instrument, warn};
 
 use crate::{
+    conntrack::{self, Conntrack, Tuple},
     model::{LinkStats, Snapshot},
     monitor::Change,
     procfs::{self, Caps, Proc},
@@ -57,6 +59,31 @@ pub struct Flow {
     pub out: Option<Arc<Trail>>,
     /// What arrives for it: the reply direction of a connected socket.
     pub inb: Option<Arc<Trail>>,
+    /// Its conntrack entry, an index into `World::conntrack`.
+    pub ct: Option<usize>,
+}
+
+impl Flow {
+    /// The tuples its packets carry: the socket's own and, behind NAT, both of its conntrack
+    /// entry's (a packet may match either direction of each).
+    pub fn tuples(&self, ct: Option<&conntrack::Table>) -> Vec<Tuple> {
+        let mut v = vec![];
+        if let Some(t) = self.sock.as_ref().and_then(sock_tuple) {
+            v.push(t);
+        }
+        if let (Some(i), Some(t)) = (self.ct, ct)
+            && let Some(e) = t.entries.get(i)
+        {
+            v.extend([e.orig, e.reply]);
+        }
+        v
+    }
+}
+
+/// A connected socket's tuple, from its own end.
+pub fn sock_tuple(s: &Sock) -> Option<Tuple> {
+    let r = s.remote?;
+    Some(Tuple::ports(s.proto.number(), s.local.ip(), s.local.port(), r.ip(), r.port()))
 }
 
 pub struct World {
@@ -68,6 +95,8 @@ pub struct World {
     pub taken: SystemTime,
     pub cycle_ms: f64,
     pub link_stats: BTreeMap<u32, LinkStats>,
+    /// The conntrack table, or why there is none.
+    pub conntrack: Result<Arc<conntrack::Table>, String>,
 }
 
 struct UserQuery {
@@ -99,6 +128,7 @@ struct State {
     queries: Vec<UserQuery>,
     next_query: u32,
     caps: Caps,
+    ct: Result<Conntrack, String>,
 }
 
 fn run(rx: mpsc::Receiver<Cmd>, ui: UnboundedSender<Msg>, caps: Caps) -> color_eyre::Result<()> {
@@ -114,7 +144,11 @@ fn run(rx: mpsc::Receiver<Cmd>, ui: UnboundedSender<Msg>, caps: Caps) -> color_e
         queries: vec![],
         next_query: 1,
         caps,
+        ct: Conntrack::open(),
     };
+    if let Err(e) = &st.ct {
+        info!(reason = %e, "no conntrack table to read; flows show the reason in their conntrack stage");
+    }
     info!(caps = %caps.summary(), "collector started");
     while let Ok(cmd) = rx.recv() {
         match cmd {
@@ -233,11 +267,28 @@ impl State {
             vec![]
         });
         let owners = procfs::socket_owners();
+        let ct = match &mut self.ct {
+            Ok(c) => match c.dump() {
+                Ok(e) => Ok(Arc::new(conntrack::Table::new(e))),
+                // Capabilities don't change while netpath runs, so a refusal is final.
+                Err(e @ crate::rtnl::NlError::Kernel { errno: libc::EPERM, .. }) => {
+                    let why = conntrack::unavailable_reason(&e);
+                    info!(reason = %why, "ctnetlink refused the dump; not asking again this run");
+                    self.ct = Err(why.clone());
+                    Err(why)
+                }
+                Err(e) => {
+                    warn!(error = %e, "conntrack dump failed; flows show the reason this cycle");
+                    Err(conntrack::unavailable_reason(&e))
+                }
+            },
+            Err(e) => Err(e.clone()),
+        };
         let mut flows = Vec::with_capacity(socks.len() + self.queries.len());
         let qs: Vec<(u32, String, Query)> = self.queries.iter().map(|u| (u.id, u.words.clone(), u.q.clone())).collect();
         for (id, words, q) in qs {
             let out = self.trail_for(&q);
-            flows.push(Flow { id: FlowId::Query(id), label: Some(words), sock: None, proc_: None, out: Some(out), inb: None });
+            flows.push(Flow { id: FlowId::Query(id), label: Some(words), sock: None, proc_: None, out: Some(out), inb: None, ct: None });
         }
         for s in socks {
             let proc_ = owners.by_inode.get(&s.inode).cloned();
@@ -263,7 +314,11 @@ impl State {
                 }
                 None => (None, None),
             };
-            flows.push(Flow { id: FlowId::Sock(s.cookie), label: None, sock: Some(s), proc_, out, inb });
+            let ctx = match (&ct, sock_tuple(&s)) {
+                (Ok(t), Some(tu)) => t.find(&tu),
+                _ => None,
+            };
+            flows.push(Flow { id: FlowId::Sock(s.cookie), label: None, sock: Some(s), proc_, out, inb, ct: ctx });
         }
         let link_stats = self.snap.links.iter().filter_map(|(i, l)| Some((*i, l.stats.clone()?))).collect();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -279,6 +334,7 @@ impl State {
             taken: SystemTime::now(),
             cycle_ms: ms,
             link_stats,
+            conntrack: ct,
         };
         let _ = ui.send(Msg::World(Arc::new(world)));
     }
