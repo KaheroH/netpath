@@ -8,6 +8,7 @@ mod conntrack;
 mod discover;
 mod dns;
 mod hosts;
+mod kernel;
 mod model;
 mod monitor;
 mod netns;
@@ -35,6 +36,7 @@ const USAGE: &str = "usage: netpath [--layout auto|small|large] [--ring PACKETS]
        netpath sweep DEV        (ARP and NDP on a device's link; ARP needs cap_net_raw)
        netpath mdns DEV         (DNS-SD browse on a device's link)
        netpath hosts            (neighbours, tailnet peers and network namespaces)
+       netpath trace [--for SECS] tcp|udp|icmp|icmpv6|any ADDR [PORT]   (drops and nf_tables verdicts; needs cap_bpf and cap_perfmon)
        netpath dump
        netpath screen WIDTHxHEIGHT [KEYS]   (render one frame headlessly)";
 
@@ -107,6 +109,7 @@ fn main() -> Result<()> {
         Some("sweep") => sweep_cli(&args[1..], false),
         Some("mdns") => sweep_cli(&args[1..], true),
         Some("hosts") => hosts_cli(),
+        Some("trace") => trace_cli(&args[1..]),
         Some("screen") => screen(&args[1..]),
         Some("-h") | Some("--help") => {
             println!("{USAGE}");
@@ -254,6 +257,57 @@ fn probe_cli(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Trace packets to or from one address in the kernel for a while, printing each event as it
+/// arrives: nf_tables chain runs with their verdicts and the expressions reached, and drops.
+fn trace_cli(args: &[String]) -> Result<()> {
+    let _tel = telemetry::init("netpath-cli")?;
+    let mut secs = 10u64;
+    let mut words: Vec<&str> = vec![];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--for" {
+            secs = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| eyre!("--for needs a number of seconds\n{USAGE}"))?;
+        } else {
+            words.push(a);
+        }
+    }
+    let proto = match words.first().copied() {
+        Some("tcp") => 6,
+        Some("udp") => 17,
+        Some("icmp") => 1,
+        Some("icmpv6") => 58,
+        Some("any") => 0,
+        _ => bail!("trace needs a protocol: tcp, udp, icmp, icmpv6 or any\n{USAGE}"),
+    };
+    let addr: std::net::IpAddr = words.get(1).ok_or_else(|| eyre!("trace needs an address\n{USAGE}"))?.parse().map_err(|e| eyre!("address: {e}"))?;
+    let port: Option<u16> = words.get(2).map(|p| p.parse()).transpose().map_err(|e| eyre!("port: {e}"))?;
+    let k = kernel::Kernel::default();
+    let label = words.join(" ");
+    let id = k.start(label.clone(), None, vec![kernel::slot(proto, None, None, Some(addr), port, 0)], telemetry::new_trace_id()).map_err(|e| eyre!(e))?;
+    emit(&format!("tracing {label} for {secs} s\n"));
+    for (key, v) in k.facts() {
+        emit(&format!("  {key}: {v}\n"));
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut last = 0;
+    while std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let new: Vec<(u64, Vec<String>)> = k.with_all(|ts| {
+            ts.iter().find(|t| t.id == id).map(|t| t.events.iter().filter(|e| e.common().n > last).map(|e| (e.common().n, e.text_lines())).collect()).unwrap_or_default()
+        });
+        for (n, lines) in new {
+            last = n;
+            for l in lines {
+                emit(&format!("{l}\n"));
+            }
+        }
+    }
+    let (chains, drops) = k.with_all(|ts| ts.iter().find(|t| t.id == id).map(|t| (t.chains, t.drops)).unwrap_or_default());
+    k.stop(id);
+    emit(&format!("{chains} chain runs, {drops} drops\n"));
+    Ok(())
+}
+
 /// Sweep (ARP + NDP) or browse (mDNS) one device's link and print what answered.
 fn sweep_cli(args: &[String], mdns: bool) -> Result<()> {
     let _tel = telemetry::init("netpath-cli")?;
@@ -385,6 +439,8 @@ async fn run(terminal: &mut ratatui::DefaultTerminal, tel: telemetry::Telemetry,
             break;
         }
     }
+    // Detach the eBPF programs before the logs close, so their teardown is logged.
+    app.kernel.stop_all();
     drop(tel);
     Ok(())
 }

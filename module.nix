@@ -5,8 +5,8 @@
 #   cap_net_admin  socket marks from sock_diag, conntrack/NAT, SO_MARK on a marked flow's probes
 #   cap_net_raw    packet capture (AF_PACKET), TTL probes (raw sockets), ARP sweeps, and the
 #                  AF_PACKET tap that reads mDNS replies the firewall would drop
-#   cap_bpf        loading the eBPF programs (milestone 4)
-#   cap_perfmon    attaching them to tracepoints and kprobes (milestone 4)
+#   cap_bpf        loading the eBPF programs (kernel tracing, `b`)
+#   cap_perfmon    attaching them to kfree_skb and the nf_tables kprobes, which read kernel memory
 #   cap_sys_ptrace reading other users' /proc/<pid>/fd and /proc/<pid>/net, to name the process
 #                  behind each socket and to see other users' network namespaces.
 #                  It also lets netpath read any process's memory; drop it from

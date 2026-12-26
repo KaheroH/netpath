@@ -1,0 +1,27 @@
+[package]
+name = "netpath-ebpf"
+version = "0.1.0"
+edition = "2024"
+
+# Built for bpfel-unknown-none with a nightly toolchain and bpf-linker, outside netpath's
+# workspace: netpath's build.rs (or ebpf.nix) builds it and netpath embeds the object.
+[dependencies]
+aya-ebpf = "0.3"
+netpath-common = { path = "../common" }
+
+[[bin]]
+name = "netpath-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 3
+debug = false
+
+[profile.release]
+panic = "abort"
+debug = 2
+lto = true
+codegen-units = 1
+
+[workspace]

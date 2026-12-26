@@ -3,7 +3,14 @@ name = "netpath"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = [".", "common"]
+exclude = ["ebpf"]
+
 [dependencies]
+aya = { version = "0.16", default-features = false }
+btf-rs = "2"
+netpath-common = { path = "common", features = ["user"] }
 chrono = "0.4.46"
 color-eyre = "0.6.5"
 crossterm = { version = "0.29.0", features = ["event-stream"] }

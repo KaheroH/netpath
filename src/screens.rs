@@ -5,6 +5,9 @@
 //! - Probes: every run netpath started (probes and sweeps), newest first › the run's facts and
 //!   its hops or the hosts it found › the selected row's packets, sent and received, decoded
 //!   over their bytes.
+//! - Kernel: every kernel trace, newest first › its facts and events (nf_tables chain runs and
+//!   drops, oldest first) › the selected event: its fields, the expressions it reached or its
+//!   stack, and the packet as the program read it.
 
 use chrono::Local;
 use palette::tui as p;
@@ -18,7 +21,8 @@ use ratatui::{
 
 use crate::{
     active::{Form, Kind, Pkt, Run},
-    app::App,
+    app::{App, Dir},
+    kernel::{KEvent, Trace},
     capture, dns,
     hosts::{Host, HostScope},
     model::ifname,
@@ -463,4 +467,209 @@ fn draw_probes_with(f: &mut Frame, area: Rect, app: &mut App, runs: &[Run]) {
         };
         scroll_text(f, r, title, app.runs_focus == 2, lines, &mut app.hop_detail_cur);
     }
+}
+
+// ---- Kernel ---------------------------------------------------------------------------------
+
+/// The stages a trace adds to a flow's trail: every event of the newest traced packet going
+/// `dir` (one sk_buff, in the order the kernel ran them).
+pub fn kernel_stages(t: &Trace, dir: Dir) -> Vec<Stage> {
+    let want = if dir == Dir::Out { 0 } else { 1 };
+    let Some(last) = t.events.iter().rev().find(|e| e.common().dir == want) else { return vec![] };
+    let (skb, at) = (last.common().skb, last.common().at);
+    let mut evs: Vec<&KEvent> = t
+        .events
+        .iter()
+        .rev()
+        .take(256)
+        .filter(|e| e.common().skb == skb && e.common().dir == want && at.duration_since(e.common().at).is_ok_and(|d| d.as_secs() < 1))
+        .collect();
+    evs.reverse();
+    evs.into_iter().map(|e| kernel_stage(t, e)).collect()
+}
+
+fn kernel_stage(t: &Trace, e: &KEvent) -> Stage {
+    let n = e.common().n;
+    match e {
+        KEvent::Chain(c) => {
+            let verdict = crate::kernel::verdict_name(c.verdict);
+            let mark = if c.verdict & 0xff == 1 { Mark::Match } else { Mark::Stop };
+            Stage {
+                kind: "nft",
+                title: format!("nft {}", crate::kernel::hook_name(c.pf, c.hook)),
+                result: format!("{} {}/{} → {verdict}", crate::kernel::family_name(c.pf), c.table, c.chain),
+                mark,
+                raw: c.exprs.iter().map(|x| x.line()).collect(),
+                fields: vec![
+                    ("seen".into(), hms(c.c.at)),
+                    ("base chain policy".into(), c.policy_name()),
+                    ("expressions reached".into(), c.exprs.len().to_string()),
+                    ("trace".into(), format!("{} (kernel, nft_do_chain)", t.id)),
+                ],
+                refs: vec!["nft(8)", "include/net/netfilter/nf_tables.h", "net/netfilter/nf_tables_core.c"],
+                subject: Subject::Kernel(t.id, n),
+            }
+        }
+        KEvent::Drop(d) => Stage {
+            kind: "drop",
+            title: "dropped".into(),
+            result: format!("{} at {}", d.reason_name, d.location),
+            mark: Mark::Stop,
+            raw: d.stack.clone(),
+            fields: vec![("seen".into(), hms(d.c.at)), ("reason".into(), format!("{} ({})", d.reason_name, d.reason)), ("trace".into(), format!("{} (kernel, skb:kfree_skb)", t.id))],
+            refs: vec!["include/net/dropreason-core.h", "net/core/skbuff.c"],
+            subject: Subject::Kernel(t.id, n),
+        },
+    }
+}
+
+fn kev_color(e: &KEvent) -> ratatui::style::Color {
+    match e {
+        KEvent::Drop(_) => p::error(),
+        KEvent::Chain(c) if c.verdict & 0xff == 1 => p::fg(),
+        KEvent::Chain(_) => p::warn(),
+    }
+}
+
+fn kev_lines(e: &KEvent, names: &crate::model::Names) -> Vec<Line<'static>> {
+    let c = e.common();
+    let dev = |i: u32| if i == 0 { "-".to_string() } else { ifname(names, i) };
+    let mut facts: Vec<(String, String)> = vec![("seen".into(), hms(c.at)), ("direction".into(), if c.dir == 0 { "out".into() } else { "in".into() })];
+    let mut lines = vec![];
+    match e {
+        KEvent::Chain(x) => {
+            facts.extend([
+                ("hook".into(), crate::kernel::hook_name(x.pf, x.hook)),
+                ("family".into(), format!("{} (NFPROTO {})", crate::kernel::family_name(x.pf), x.pf)),
+                ("table".into(), x.table.clone()),
+                ("base chain".into(), x.chain.clone()),
+                ("returned".into(), format!("{} ({})", crate::kernel::verdict_name(x.verdict), x.verdict)),
+                ("base chain policy".into(), x.policy_name()),
+                ("in / out device".into(), format!("{} / {}", dev(x.in_if), dev(x.out_if))),
+                ("nested in".into(), format!("{} other chain runs on this task", x.depth)),
+                ("run".into(), format!("{:#x} (cpu << 48 | count)", x.seq)),
+            ]);
+        }
+        KEvent::Drop(x) => {
+            facts.extend([("reason".into(), format!("{} (enum skb_drop_reason {})", x.reason_name, x.reason)), ("dropped at".into(), x.location.clone())]);
+        }
+    }
+    facts.extend([
+        ("device (skb->dev)".into(), dev(c.ifindex)),
+        ("length (skb->len)".into(), c.len.to_string()),
+        ("cpu".into(), c.cpu.to_string()),
+        ("task".into(), format!("pid {} tid {}", c.pid, c.tid)),
+        ("sk_buff".into(), format!("{:#x}", c.skb)),
+    ]);
+    lines.extend(kv_lines(&facts));
+    match e {
+        KEvent::Chain(x) => {
+            section(&mut lines, &format!("expressions reached {}", x.exprs.len()));
+            if x.exprs.is_empty() {
+                lines.push(Line::styled("none of the probed eval functions ran (inlined comparisons and payload loads aren't probed)", Style::new().fg(p::muted())));
+            }
+            for ex in &x.exprs {
+                let fg = if ex.code.is_some() { p::fg_bright() } else { p::fg() };
+                lines.push(Line::styled(ex.line(), Style::new().fg(fg)));
+            }
+            section(&mut lines, "rules");
+            lines.push(Line::raw(format!("nft -a list chain {}", x.path())));
+            for ch in x.exprs.iter().map(|e| e.chain.as_str()).filter(|c| !c.is_empty() && *c != x.chain) {
+                let l = format!("nft -a list chain {} {} {ch}", crate::kernel::family_name(x.pf), x.table);
+                if !lines.iter().any(|x| x.to_string() == l) {
+                    lines.push(Line::raw(l));
+                }
+            }
+        }
+        KEvent::Drop(x) => {
+            section(&mut lines, &format!("kernel stack {}", x.stack.len()));
+            lines.extend(x.stack.iter().map(|f| Line::raw(f.clone())));
+        }
+    }
+    section(&mut lines, &format!("packet ({} of {} bytes, from the network header)", c.pkt.bytes.len(), c.len));
+    if c.pkt.bytes.is_empty() {
+        lines.push(Line::styled("not read", Style::new().fg(p::muted())));
+    } else {
+        lines.extend(packet_lines(&c.pkt));
+    }
+    section(&mut lines, "sources");
+    let refs: &[&str] = match e {
+        KEvent::Chain(_) => &["kprobe and kretprobe on nft_do_chain, kprobes on the expression eval functions", "nft(8), include/net/netfilter/nf_tables.h, net/netfilter/nf_tables_core.c"],
+        KEvent::Drop(_) => &["raw tracepoint skb:kfree_skb", "include/net/dropreason-core.h, net/core/skbuff.c"],
+    };
+    lines.extend(refs.iter().map(|r| Line::styled(r.to_string(), Style::new().fg(p::subtle()))));
+    lines
+}
+
+pub fn draw_kernel(f: &mut Frame, area: Rect, app: &mut App) {
+    let kernel = app.kernel.clone();
+    // Before taking the lock: facts() takes it too, and std's Mutex isn't reentrant.
+    let kfacts = kernel.facts();
+    kernel.with_all(|ts| draw_kernel_with(f, area, app, ts, &kfacts));
+}
+
+fn draw_kernel_with(f: &mut Frame, area: Rect, app: &mut App, ts: &[Trace], kfacts: &[(String, String)]) {
+    let [a, b, c] = panes(area, app.kern_focus, app.profile, [26, 44, 30]);
+    let pos = app.ktrace_pos(ts);
+    if let Some(r) = a {
+        if ts.is_empty() {
+            let blk = block("traces 0", app.kern_focus == 0);
+            let inner = blk.inner(r);
+            blk.render(r, f.buffer_mut());
+            let mut msg = vec![Line::styled("nothing traced yet: b on a flow (Flows) traces its packets in the kernel", Style::new().fg(p::muted())), Line::raw("")];
+            msg.extend(kv_lines(kfacts));
+            Paragraph::new(msg).wrap(Wrap { trim: false }).render(inner, f.buffer_mut());
+        } else {
+            let rows: Vec<(String, ratatui::style::Color)> = ts.iter().map(|t| (t.row(), if t.running() { p::info() } else { p::fg() })).collect();
+            list(f, r, format!("traces {}", ts.len()), app.kern_focus == 0, &rows, &mut app.ktrace_cur);
+        }
+    }
+    let Some(t) = ts.get(pos) else { return };
+    let epos = app.kev_pos(t);
+    if let Some(r) = b {
+        let mut facts = vec![
+            ("state".to_string(), if t.running() { "tracing".to_string() } else { format!("stopped {}", t.stopped.map(hms).unwrap_or_default()) }),
+            ("started".into(), hms(t.started)),
+            ("trace id".into(), t.trace_id.clone()),
+            ("events".into(), format!("{} ({} chain runs, {} drops; {} kept)", t.total, t.chains, t.drops, t.events.len())),
+        ];
+        for s in &t.slots {
+            facts.push(("matches".into(), slot_text(s)));
+        }
+        facts.extend(kfacts.iter().cloned());
+        let fh = (facts.len() as u16 + 2).min(r.height / 2);
+        let [top, rest] = Layout::vertical([Constraint::Length(fh), Constraint::Min(0)]).areas(r);
+        let blk = block(format!("trace {} {}", t.id, t.label), false);
+        let inner = blk.inner(top);
+        blk.render(top, f.buffer_mut());
+        Paragraph::new(kv_lines(&facts)).wrap(Wrap { trim: false }).style(crate::ui::base()).render(inner, f.buffer_mut());
+        let w = rest.width.saturating_sub(2) as usize;
+        let rows: Vec<(String, ratatui::style::Color)> = t.events.iter().map(|e| (trunc(&e.line(), w), kev_color(e))).collect();
+        let title = if app.sel_kev.is_none() { format!("events {} (following)", rows.len()) } else { format!("events {}", rows.len()) };
+        list(f, rest, title, app.kern_focus == 1, &rows, &mut app.kev_cur);
+    }
+    if let Some(r) = c {
+        let names = app.world.as_ref().map(|w| w.snap.names()).unwrap_or_default();
+        let (title, lines) = match t.events.get(epos) {
+            Some(e) => (format!("event {}", e.common().n), kev_lines(e, &names)),
+            None => ("event".into(), vec![Line::styled(if t.running() { "waiting for a matching packet" } else { "no events" }, Style::new().fg(p::muted()))]),
+        };
+        scroll_text(f, r, title, app.kern_focus == 2, lines, &mut app.kev_detail_cur);
+    }
+}
+
+fn slot_text(s: &netpath_common::Slot) -> String {
+    let addr = |a: &[u8; 16], port: u16| {
+        let ip = if *a == [0; 16] { "*".to_string() } else { std::net::Ipv6Addr::from(*a).to_canonical().to_string() };
+        if port == 0 { ip } else { format!("{ip}:{port}") }
+    };
+    let proto = match s.proto {
+        0 => "any".to_string(),
+        6 => "tcp".into(),
+        17 => "udp".into(),
+        1 => "icmp".into(),
+        58 => "icmpv6".into(),
+        x => format!("proto {x}"),
+    };
+    format!("{proto} {} ↔ {} ({} as written)", addr(&s.src, s.sport), addr(&s.dst, s.dport), if s.dir == 0 { "out" } else { "in" })
 }

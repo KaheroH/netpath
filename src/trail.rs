@@ -144,6 +144,8 @@ pub enum Subject {
     Conntrack(crate::conntrack::Tuple),
     /// A probe hop: the run and the TTL.
     Hop(u32, u8),
+    /// A kernel trace's event: the trace and the event's number.
+    Kernel(u8, u64),
 }
 
 #[derive(Clone, Debug)]

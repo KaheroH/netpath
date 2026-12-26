@@ -16,6 +16,7 @@ use crate::{
     active::{Active, Kind, Method, Run},
     capture::{Capture, Packet},
     hosts::{Host, HostScope},
+    kernel::Kernel,
     collect::{Cmd, Flow, FlowId, Msg, World},
     conntrack::Tuple,
     model::{Family, Names},
@@ -36,6 +37,7 @@ pub enum Screen {
     Packets,
     Hosts,
     Probes,
+    Kernel,
 }
 
 /// What a probe started from the keyboard aims at, and what it inherits from a flow.
@@ -297,6 +299,17 @@ pub struct App {
     pub sel_run: Option<u32>,
     pub hop_cur: Cursor,
     pub hop_detail_cur: Cursor,
+
+    // Kernel tracing and its screen.
+    pub kernel: Kernel,
+    pub kern_focus: usize,
+    pub ktrace_cur: Cursor,
+    /// The selected trace, by id.
+    pub sel_ktrace: Option<u8>,
+    pub kev_cur: Cursor,
+    /// The selected event, by number; None follows the newest.
+    pub sel_kev: Option<u64>,
+    pub kev_detail_cur: Cursor,
 }
 
 impl App {
@@ -353,6 +366,13 @@ impl App {
             sel_run: None,
             hop_cur: Cursor::default(),
             hop_detail_cur: Cursor::default(),
+            kernel: Kernel::default(),
+            kern_focus: 0,
+            ktrace_cur: Cursor::default(),
+            sel_ktrace: None,
+            kev_cur: Cursor::default(),
+            sel_kev: None,
+            kev_detail_cur: Cursor::default(),
         }
     }
 
@@ -481,6 +501,17 @@ impl App {
                 Dir::In => v.iter().skip(1).position(|s| !matches!(s.kind, "device" | "qdisc")).map(|p| p + 1),
             };
             v.insert(at.unwrap_or(v.len()), st);
+        }
+        // What the kernel did to the flow's newest packet this way, from a trace: its chain runs
+        // and any drop, where netfilter runs (beside conntrack).
+        let kst = self.kernel.with_all(|ts| ts.iter().find(|t| t.flow == Some(f.id)).map(|t| crate::screens::kernel_stages(t, self.dir)).unwrap_or_default());
+        if !kst.is_empty() {
+            let at = v.iter().position(|s| s.kind == "conntrack").map(|p| p + 1).or_else(|| match self.dir {
+                Dir::Out => v.iter().position(|s| matches!(s.kind, "neighbour" | "device" | "deliver" | "kernel")),
+                Dir::In => v.iter().skip(1).position(|s| !matches!(s.kind, "device" | "qdisc")).map(|p| p + 1),
+            });
+            let at = at.unwrap_or(v.len()).min(v.len());
+            v.splice(at..at, kst);
         }
         // Past the device: the hops the newest probe to this destination found.
         if self.dir == Dir::Out
@@ -714,7 +745,7 @@ impl App {
         v.push((TableKind::Qdiscs, "qdiscs".into(), s.qdiscs.len()));
         v.push((TableKind::Conntrack, "conntrack".into(), w.conntrack.as_ref().map(|t| t.entries.len()).unwrap_or(0)));
         v.push((TableKind::Changes, "changes (rtnetlink)".into(), self.changes.len()));
-        v.push((TableKind::Process, "netpath (this process)".into(), 4));
+        v.push((TableKind::Process, "netpath (this process)".into(), 5));
         v
     }
 
@@ -793,13 +824,24 @@ impl App {
         };
         let (n, running) = self.active.with_all(|r| (r.len(), r.iter().filter(|x| x.finished.is_none()).count()));
         let runs = (format!("probes and sweeps: {n} kept, {running} running"), vec![("kept".into(), n.to_string()), ("running".into(), running.to_string())], Subject::None);
-        vec![caps, collector, capture, runs]
+        let kfacts = self.kernel.facts();
+        let kernel = (format!("kernel tracing: {} running, {}", self.kernel.running(), kfacts.first().map(|f| f.1.clone()).unwrap_or_default()), kfacts, Subject::None);
+        vec![caps, collector, capture, runs, kernel]
     }
 
     /// Jump from a trail stage to its entry on the Tables screen.
     #[instrument(level = "debug", skip(self))]
     fn open_in_tables(&mut self, subject: Subject) {
         let Some(w) = self.world.clone() else { return };
+        if let Subject::Kernel(trace, n) = subject {
+            self.screen = Screen::Kernel;
+            self.sel_ktrace = Some(trace);
+            self.sel_kev = Some(n);
+            self.kev_detail_cur = Cursor::default();
+            self.kern_focus = 1;
+            info!(trace, n, "opened the kernel event on the Kernel screen");
+            return;
+        }
         if let Subject::Hop(run, ttl) = subject {
             self.screen = Screen::Probes;
             self.sel_run = Some(run);
@@ -870,6 +912,7 @@ impl App {
             }
             KeyCode::Char('5') => self.screen = Screen::Hosts,
             KeyCode::Char('6') => self.screen = Screen::Probes,
+            KeyCode::Char('7') => self.screen = Screen::Kernel,
             KeyCode::Char('T') => self.telemetry = true,
             KeyCode::Char('r') => self.send(Cmd::Refresh { trace_id }),
             KeyCode::Char('c') => self.toggle_capture(trace_id),
@@ -880,6 +923,7 @@ impl App {
                 Screen::Packets => self.packets_key(key, trace_id),
                 Screen::Hosts => self.hosts_key(key, trace_id),
                 Screen::Probes => self.probes_key(key, trace_id),
+                Screen::Kernel => self.kernel_key(key, trace_id),
             },
         }
     }
@@ -1002,7 +1046,107 @@ impl App {
             }
             KeyCode::Char('p') => self.probe_key(self.probe_ctx_for_flow(), false, trace_id),
             KeyCode::Char('P') => self.probe_key(self.probe_ctx_for_flow(), true, trace_id),
+            KeyCode::Char('b') => self.toggle_kernel_trace(trace_id),
             _ => {}
+        }
+    }
+
+    // ---- Kernel tracing ---------------------------------------------------------------------
+
+    /// `b` on a flow: start tracing its packets in the kernel, or stop.
+    #[instrument(level = "info", skip(self), fields(trace_id = %trace_id))]
+    fn toggle_kernel_trace(&mut self, trace_id: String) {
+        let Some(f) = self.selected_flow().cloned() else { return };
+        let Some(w) = self.world.clone() else { return };
+        if let Some(id) = self.kernel.running_for(f.id) {
+            self.kernel.stop(id);
+            self.notice = Some(format!("kernel trace {id} stopped"));
+            return;
+        }
+        let local: Vec<std::net::IpAddr> = w.snap.addrs.iter().map(|a| a.prefix.addr.to_canonical()).collect();
+        let slots = crate::kernel::flow_slots(&f, w.conntrack.as_ref().ok().map(|t| t.as_ref()), &local);
+        let label = crate::ui::short_flow(&f, &w.snap.names());
+        match self.kernel.start(label, Some(f.id), slots, trace_id) {
+            Ok(id) => {
+                self.sel_ktrace = Some(id);
+                self.sel_kev = None;
+                self.notice = Some(format!("kernel trace {id} started: Kernel (7) shows it, b stops it"));
+            }
+            Err(e) => self.notice = Some(format!("kernel trace: {e}")),
+        }
+    }
+
+    /// The selected trace's position among `traces` (newest first).
+    pub fn ktrace_pos(&mut self, traces: &[crate::kernel::Trace]) -> usize {
+        let pos = self.sel_ktrace.and_then(|id| traces.iter().position(|t| t.id == id)).unwrap_or(self.ktrace_cur.pos.min(traces.len().saturating_sub(1)));
+        self.ktrace_cur.pos = pos;
+        self.sel_ktrace = traces.get(pos).map(|t| t.id);
+        pos
+    }
+
+    /// The selected event's position in a trace (oldest first); the newest while following.
+    pub fn kev_pos(&mut self, t: &crate::kernel::Trace) -> usize {
+        let len = t.events.len();
+        let pos = match self.sel_kev {
+            Some(n) => t.events.iter().position(|e| e.common().n == n).unwrap_or(self.kev_cur.pos.min(len.saturating_sub(1))),
+            None => len.saturating_sub(1),
+        };
+        self.kev_cur.pos = pos;
+        pos
+    }
+
+    fn kernel_key(&mut self, key: KeyEvent, trace_id: String) {
+        let kernel = self.kernel.clone();
+        let (ids, sel) = kernel.with_all(|ts| {
+            let pos = self.ktrace_pos(ts);
+            let sel = ts.get(pos).map(|t| {
+                let p = self.kev_pos(t);
+                (t.id, t.running(), t.flow, t.label.clone(), t.slots.clone(), t.events.iter().map(|e| e.common().n).collect::<Vec<u64>>(), p)
+            });
+            (ts.iter().map(|t| t.id).collect::<Vec<u8>>(), sel)
+        });
+        if let Some(d) = Self::vertical(&key) {
+            match self.kern_focus {
+                0 => {
+                    self.ktrace_cur.step(d, ids.len());
+                    self.sel_ktrace = ids.get(self.ktrace_cur.pos).copied();
+                    self.sel_kev = None;
+                    self.kev_detail_cur = Cursor::default();
+                }
+                1 => {
+                    if let Some((.., ns, p)) = &sel {
+                        let mut c = Cursor { pos: *p, offset: self.kev_cur.offset };
+                        c.step(d, ns.len());
+                        // Back on the newest row: follow again.
+                        self.sel_kev = if c.pos + 1 >= ns.len() { None } else { ns.get(c.pos).copied() };
+                        self.kev_cur = c;
+                        self.kev_detail_cur = Cursor::default();
+                    }
+                }
+                _ => self.kev_detail_cur.step(d, 10_000),
+            }
+            return;
+        }
+        if Self::horizontal(&key, &mut self.kern_focus) {
+            return;
+        }
+        if key.code == KeyCode::Char('b')
+            && let Some((id, running, flow, label, slots, ..)) = sel
+        {
+            if running {
+                self.kernel.stop(id);
+                self.notice = Some(format!("kernel trace {id} stopped"));
+            } else {
+                // Again, with the same tuples.
+                match self.kernel.start(label, flow, slots, trace_id) {
+                    Ok(n) => {
+                        self.sel_ktrace = Some(n);
+                        self.sel_kev = None;
+                        self.notice = Some(format!("kernel trace {n} started"));
+                    }
+                    Err(e) => self.notice = Some(format!("kernel trace: {e}")),
+                }
+            }
         }
     }
 

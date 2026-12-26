@@ -19,6 +19,7 @@ netpath probe 1.1.1.1 tcp 443 # TTL probes, traceroute style (icmp | udp [PORT] 
 netpath sweep wlp10s0         # ARP and NDP on one device's link
 netpath mdns wlp10s0          # DNS-SD browse on one device's link
 netpath hosts                 # neighbours, tailnet peers, network namespaces
+netpath trace tcp 1.1.1.1 443 # nf_tables verdicts and drops for packets to or from it (--for SECS, default 10)
 netpath dump                  # every table, ip-style, plus sockets and conntrack
 netpath screen 200x50 "2i"    # render one frame after replaying keys (⏸ waits a second), for debugging
 ```
@@ -35,11 +36,12 @@ Each screen is three panes that read left to right, from the whole down to the p
 - `4` Packets: scopes (all packets, packets no socket claims, each socket with its count) › the scope's packets, one line each in `tcpdump -i any -S` form › the selected packet's layers, each with its fields and byte range, over a hex dump coloured by layer.
 - `5` Hosts: scopes (each LAN device, the tailnet, the network namespaces) › the scope's hosts › one host's facts from each source that knows it, the probes of it and the flows to or through it.
 - `6` Probes: every run netpath started, newest first › the run's facts and its hops (or the hosts it found) › the selected row's packets, sent and received, decoded over their bytes.
+- `7` Kernel: every kernel trace, newest first › the trace's facts and its events (chain runs and drops, oldest first, following the newest until you move up) › the selected event's fields, the nf_tables expressions it reached or its kernel stack, and the packet as the program read it.
 - `T` telemetry: netpath's own components and logs (flowmap).
 
 The header line holds the screen tabs, the clock, where the cursor is, and short capture, probe and capability states, dropping the short states first when the terminal is narrow. The collector's cycle time, table generation, socket count and unreadable /proc entries are on Tables › netpath (this process).
 
-Keys are classic Colemak: `h` `n` `e` `i` (or the arrows) move left, down, up and right, `N`/`E` move a page and `g`/`G` go to the top and bottom, Enter and Esc go in and out a pane, `t` traces a typed destination (a name works too), `/` filters, `d` flips between the outbound and the reply direction, `s` hides skipped rules, `a` shows listeners, `o` opens a stage's entry on the Tables screen, `x` drops a query, `c` starts or stops the capture, `r` re-reads the tables, `q` quits. On the Packets screen the packet list follows the newest packet until you move up, and `G` follows again. `w` writes the scope's packets to `$XDG_STATE_HOME/netpath/captures/<time>-<scope>.pcap`, and `C` empties the ring. `p` probes the selected flow or host and `P` asks for the method first. On the Hosts screen `s` sweeps the selected LAN (ARP and NDP) and `m` browses its mDNS. On the Probes screen `p` runs the selected run again.
+Keys are classic Colemak: `h` `n` `e` `i` (or the arrows) move left, down, up and right, `N`/`E` move a page and `g`/`G` go to the top and bottom, Enter and Esc go in and out a pane, `t` traces a typed destination (a name works too), `/` filters, `d` flips between the outbound and the reply direction, `s` hides skipped rules, `a` shows listeners, `o` opens a stage's entry on the Tables screen, `x` drops a query, `c` starts or stops the capture, `r` re-reads the tables, `q` quits. On the Packets screen the packet list follows the newest packet until you move up, and `G` follows again. `w` writes the scope's packets to `$XDG_STATE_HOME/netpath/captures/<time>-<scope>.pcap`, and `C` empties the ring. `p` probes the selected flow or host and `P` asks for the method first. On the Hosts screen `s` sweeps the selected LAN (ARP and NDP) and `m` browses its mDNS. On the Probes screen `p` runs the selected run again. `b` on a flow traces its packets in the kernel, and `b` again stops; on the Kernel screen `b` stops the selected trace or starts it again with the same tuples.
 
 The Flows trail of a connected socket includes a conntrack stage. Going out, it sits after the route lookup and before the next hop (LOCAL_OUT, then POST_ROUTING). Coming in, it sits after the input device and before the rules (PRE_ROUTING). The stage holds the entry's `conntrack -L` line, both tuples, status bits, timeout, mark, zone and counters. Counters and start times appear only when `net.netfilter.nf_conntrack_acct` and `nf_conntrack_timestamp` are on.
 
@@ -59,6 +61,15 @@ A probe sends three packets at each TTL from 1 to 30 (`max N` changes the top), 
 
 An ARP sweep asks for every address of the device's IPv4 subnets (up to a /22). An NDP sweep sends one echo to ff02::1. mDNS browsing runs DNS-SD in three rounds as a legacy unicast querier: service types, then instances, then the SRV, TXT and address records still missing. Its replies come from each responder's own address, which a stateful firewall's conntrack entry for the query (to 224.0.0.251) doesn't cover. With `cap_net_raw`, an AF_PACKET tap reads them before netfilter does.
 
+## Kernel tracing
+
+`b` loads eBPF programs that report, for the flow's packets only, what the kernel did to them. A packet belongs to the flow when its tuple matches the socket's or either of its conntrack entry's (so NAT is followed), in either direction. A listener matches anything to or from its port.
+
+- Each nf_tables base chain the packet ran through: the hook, family, table and chain, the verdict `nft_do_chain` returned, and the chain's policy. With it, every expression the packet reached, in order, with the chain and handle of its rule (`nft -a list chain …` shows the rule). Immediates show the verdict they set, so a jump, the accept or the drop that ended the run is visible. On 6.x kernels a dropping chain frees the packet itself and returns `stolen`, and the drop appears as its own event.
+- Each drop (skb:kfree_skb): the reason from `enum skb_drop_reason`, the dropping function and the kernel stack, formatted in the kernel (`%pS`), so `kptr_restrict` doesn't hide them.
+
+The trail shows the newest traced packet's chain runs and drop beside the conntrack stage, and `o` opens one on the Kernel screen. The kernel structs the programs read (`sk_buff`, `nft_chain`, `nft_rule_dp`, …) are located from `/sys/kernel/btf`, so they follow the running kernel. Comparisons and payload loads that nf_tables inlines (`cmp` and `payload` fast paths, `bitwise`) never call an eval function, so they don't appear among the expressions reached. Packets whose network header isn't set yet (drops in a driver, say) can't be matched to a flow. The programs are detached when the last trace stops.
+
 ## Where the data comes from
 
 | Data | Source |
@@ -76,15 +87,20 @@ An ARP sweep asks for every address of the device's IPv4 subnets (up to a /22). 
 | probes | raw sockets (raw(7)): IPv4 with IP_HDRINCL, IPv6 with IPV6_CHECKSUM and IPV6_UNICAST_HOPS |
 | sweeps | AF_PACKET for ARP, an ICMPv6 ping socket for NDP, UDP to 224.0.0.251:5353 for mDNS |
 | hop names | getnameinfo(3), so whatever nsswitch and the resolver say |
+| chain runs, verdicts, rules reached | kprobe and kretprobe on `nft_do_chain`, kprobes on every nf_tables expression eval function in the loaded modules' BTF |
+| drops | raw tracepoint `skb:kfree_skb` |
+| kernel struct layouts, drop reason names | BTF, `/sys/kernel/btf/vmlinux` and the nf_tables modules' split BTF |
 
 ## Capabilities
 
-As a normal user netpath sees most of this, but not all of it. The NixOS module (`programs.netpath.enable`) installs `/run/wrappers/bin/netpath` with `cap_net_admin,cap_net_raw,cap_bpf,cap_perfmon,cap_sys_ptrace`. The header shows how many of the five the running process holds (`caps 5/5`), and Tables › netpath (this process) names each one with what it unlocks. Without `cap_net_admin`, ctnetlink refuses the conntrack dump (EPERM), and the conntrack stage and table say so. Without `cap_net_raw`, `c` reports EPERM and nothing is captured, probes and ARP sweeps report EPERM, and mDNS reads only its UDP socket. NDP sweeps need no capability, only a group in `net.ipv4.ping_group_range`. Other namespaces are read without entering them, so their policy rules, other routing tables and nftables stay unseen (setns(2) would need `cap_sys_admin`). Another user's namespaces need `cap_sys_ptrace` to read. On a host without `nf_conntrack` loaded, netpath doesn't ask, since asking would make the kernel load the modules. Without `cap_net_admin`, sock_diag also omits socket marks, and the trail assumes 0 (which matters for Tailscale's own sockets, marked 0x80000). Without `cap_sys_ptrace`, a socket owned by another user shows only its uid, since reading `/proc/<pid>/fd` needs ptrace access. That capability also lets netpath read any process's memory, so `programs.netpath.capabilities` can drop it.
+As a normal user netpath sees most of this, but not all of it. The NixOS module (`programs.netpath.enable`) installs `/run/wrappers/bin/netpath` with `cap_net_admin,cap_net_raw,cap_bpf,cap_perfmon,cap_sys_ptrace`. The header shows how many of the five the running process holds (`caps 5/5`), and Tables › netpath (this process) names each one with what it unlocks. Without `cap_net_admin`, ctnetlink refuses the conntrack dump (EPERM), and the conntrack stage and table say so. Without `cap_net_raw`, `c` reports EPERM and nothing is captured, probes and ARP sweeps report EPERM, and mDNS reads only its UDP socket. NDP sweeps need no capability, only a group in `net.ipv4.ping_group_range`. Other namespaces are read without entering them, so their policy rules, other routing tables and nftables stay unseen (setns(2) would need `cap_sys_admin`). Another user's namespaces need `cap_sys_ptrace` to read. Kernel tracing needs `cap_bpf` (loading the programs) and `cap_perfmon` (kprobes, and reading kernel memory from them); without them `b` reports EPERM. On a host without `nf_conntrack` loaded, netpath doesn't ask, since asking would make the kernel load the modules. Without `cap_net_admin`, sock_diag also omits socket marks, and the trail assumes 0 (which matters for Tailscale's own sockets, marked 0x80000). Without `cap_sys_ptrace`, a socket owned by another user shows only its uid, since reading `/proc/<pid>/fd` needs ptrace access. That capability also lets netpath read any process's memory, so `programs.netpath.capabilities` can drop it.
 
 ## Developing
 
 `nix develop` (or direnv, via `.envrc`) gives the Rust toolchain pinned in `flake.lock`. Use it rather than rustup: a Nix GC can delete the glibc a rustup toolchain was patched against.
 
+The eBPF programs (`ebpf/`, sharing their types with netpath through `common/`) need a nightly toolchain for `-Z build-std=core` on `bpfel-unknown-none`, plus bpf-linker. The dev shell sets `NETPATH_BPF_CARGO` to the flake's pinned nightly, and `build.rs` builds `ebpf/` with it. The package builds the object in `ebpf.nix` and passes it in as `NETPATH_EBPF_OBJ`. `nix build .#checks.x86_64-linux.trace` boots two VMs, traces an accepted and a dropped connection through the stock NixOS firewall as an ordinary user through the wrapper, and checks the output.
+
 ## Status
 
-Milestones 1 (host stack, trails, sockets, map, tables), 2 (packet capture, conntrack and NAT) and 3 (LAN, tailnet and namespace discovery, TTL probes and sweeps) are in. Still to come: eBPF tracing through netfilter and the stack (4).
+All four milestones are in: 1 (host stack, trails, sockets, map, tables), 2 (packet capture, conntrack and NAT), 3 (LAN, tailnet and namespace discovery, TTL probes and sweeps) and 4 (eBPF tracing of nf_tables verdicts and drops).

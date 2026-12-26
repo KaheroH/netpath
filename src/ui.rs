@@ -138,6 +138,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Screen::Packets => draw_packets(f, body, app),
             Screen::Hosts => crate::screens::draw_hosts(f, body, app),
             Screen::Probes => crate::screens::draw_probes(f, body, app),
+            Screen::Kernel => crate::screens::draw_kernel(f, body, app),
         }
     }
     draw_footer(f, footer, app);
@@ -163,8 +164,17 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Screen::Packets => "Packets".into(),
         Screen::Hosts => format!("Hosts › {}", app.host_scopes().get(app.hscope_cur.pos).map(|s| s.1.clone()).unwrap_or_default()),
         Screen::Probes => format!("Probes › {}", app.sel_run.and_then(|id| app.active.with(id, |r| r.label())).unwrap_or_default()),
+        Screen::Kernel => format!("Kernel › {}", app.sel_ktrace.and_then(|id| app.kernel.with_all(|ts| ts.iter().find(|t| t.id == id).map(|t| t.label.clone()))).unwrap_or_default()),
     };
-    const TABS: [(&str, Screen, &str); 6] = [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets"), ("5", Screen::Hosts, "Hosts"), ("6", Screen::Probes, "Probes")];
+    const TABS: [(&str, Screen, &str); 7] = [
+        ("1", Screen::Flows, "Flows"),
+        ("2", Screen::Map, "Map"),
+        ("3", Screen::Tables, "Tables"),
+        ("4", Screen::Packets, "Packets"),
+        ("5", Screen::Hosts, "Hosts"),
+        ("6", Screen::Probes, "Probes"),
+        ("7", Screen::Kernel, "Kernel"),
+    ];
     // Full tabs, or numbers with only the current screen named.
     let tabs = |full: bool| -> Vec<Span<'static>> {
         TABS.iter()
@@ -190,6 +200,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let running = app.active.running();
     if running > 0 {
         optional.push(vec![Span::styled(format!("sending {running}"), Style::new().fg(p::info()))]);
+    }
+    let tracing_n = app.kernel.running();
+    if tracing_n > 0 {
+        optional.push(vec![Span::styled(format!("tracing {tracing_n}"), Style::new().fg(p::info()))]);
     }
     if let Some(w) = &app.world {
         let missing = w.caps.missing();
@@ -248,6 +262,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             spans.extend([key("d"), lbl(if app.dir == Dir::Out { "dir:out" } else { "dir:in" }), key("s"), lbl(if app.hide_skipped { "skipped:hidden" } else { "skipped:shown" })]);
             spans.extend([key("a"), lbl(if app.show_listeners { "listeners:on" } else { "listeners:off" }), key("o"), lbl("open entry")]);
             spans.extend([key("p"), lbl("probe"), key("P"), lbl("probe with…")]);
+            let traced = app.selected.is_some_and(|id| app.kernel.running_for(id).is_some());
+            spans.extend([key("b"), lbl(if traced { "kernel trace:on" } else { "kernel trace:off" })]);
             if matches!(app.selected, Some(FlowId::Query(_))) {
                 spans.extend([key("x"), lbl("drop query")]);
             }
@@ -256,6 +272,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Screen::Tables => {}
         Screen::Hosts => spans.extend([key("s"), lbl("sweep arp+ndp"), key("m"), lbl("mdns"), key("p"), lbl("probe"), key("P"), lbl("probe with…")]),
         Screen::Probes => spans.extend([key("p"), lbl("run again")]),
+        Screen::Kernel => spans.extend([key("b"), lbl("stop / trace again")]),
         Screen::Packets => {
             spans.extend([key("w"), lbl("write pcap"), key("C"), lbl("clear")]);
             if !app.pkt_follow {
@@ -1170,7 +1187,7 @@ mod tests {
         let mut app = App::new(tx, StatusSink::default(), flow, Profile::Auto, 100);
         app.on_msg(Msg::World(Arc::new(world())));
         for (w, h) in [(60, 12), (120, 30), (200, 50)] {
-            for scr in ['1', '2', '3', '4', '5', '6'] {
+            for scr in ['1', '2', '3', '4', '5', '6', '7'] {
                 key(&mut app, scr);
                 for k in ['n', 'i', 'n', 'i', 'e', 'h'] {
                     key(&mut app, k);
@@ -1206,5 +1223,30 @@ mod tests {
         }
         key(&mut app, '6');
         assert!(screen(&mut app, 200, 30).contains("nothing sent yet"));
+        // Kernel: nothing traced, then a sample trace of the selected flow.
+        key(&mut app, '7');
+        assert!(screen(&mut app, 200, 30).contains("nothing traced yet"));
+        key(&mut app, '1');
+        let flow = app.selected;
+        app.kernel.insert_sample(flow);
+        key(&mut app, '7');
+        for k in ['h', 'h', 'i', 'g'] {
+            key(&mut app, k);
+        }
+        let out = screen(&mut app, 200, 40);
+        println!("{out}");
+        for want in ["traces 1", "input ip filter INPUT → accept", "rule 15 in INPUT: immediate jump nixos-fw", "rule 2 in nixos-fw-accept: immediate accept", "nft -a list chain ip filter INPUT"] {
+            assert!(out.contains(want), "kernel screen missing {want:?}");
+        }
+        key(&mut app, 'G');
+        let out = screen(&mut app, 200, 40);
+        assert!(out.contains("→ stolen"), "kernel screen missing the stolen run");
+        // The trail: the newest outbound packet's chain run and its drop.
+        key(&mut app, '1');
+        let out = screen(&mut app, 200, 40);
+        println!("{out}");
+        for want in ["nft input", "ip filter/INPUT → stolen", "dropped", "NETFILTER_DROP"] {
+            assert!(out.contains(want), "trail missing {want:?}");
+        }
     }
 }

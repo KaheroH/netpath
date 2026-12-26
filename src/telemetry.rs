@@ -143,7 +143,7 @@ pub fn init(prefix: &str) -> Result<Telemetry> {
 /// netpath's components, left to right in the direction data flows: the UI sends commands to
 /// the collector, the collector reads the kernel through the API clients, and every span with a
 /// `peer` field (rtnetlink, sock_diag, ctnetlink, af_packet, procfs, theme_file, tailscaled,
-/// network, lan, resolver) lands in the externals column.
+/// network, lan, resolver, btf, bpf) lands in the externals column.
 pub fn topology() -> flowmap::Topology {
     flowmap::Topology::new("netpath")
         .column("UI")
@@ -171,5 +171,8 @@ pub fn topology() -> flowmap::Topology {
         .node("active", "active runs", &["netpath::active"])
         .node("probe", "TTL probes", &["netpath::probe"])
         .node("discover", "LAN sweeps", &["netpath::discover"])
+        // eBPF tracing: peer = "btf" (reading /sys/kernel/btf) and "bpf" (load, attach and the
+        // ring buffer reader).
+        .node("kernel", "eBPF tracing", &["netpath::kernel"])
         .externals("Kernel")
 }
