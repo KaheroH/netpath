@@ -1048,6 +1048,7 @@ dependencies = [
  "netlink-sys",
  "palette 0.1.0",
  "ratatui",
+ "serde_json",
  "thiserror 2.0.24",
  "tokio",
  "tracing",

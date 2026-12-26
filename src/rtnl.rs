@@ -15,6 +15,7 @@ use netlink_packet_route::{
     address::{AddressAttribute, AddressMessage},
     link::{LinkAttribute, LinkFlags, LinkInfo, LinkMessage},
     neighbour::{NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState},
+    nsid::{NsidAttribute, NsidMessage},
     route::{
         RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteMetric,
         RoutePreference, RouteType, RouteVia,
@@ -131,6 +132,23 @@ impl Rtnl {
             return Ok(out);
         }
         Err(NlError::Interrupted { what })
+    }
+
+    /// The id this namespace has given the network namespace a process is in (RTM_GETNSID by
+    /// pid, what `ip netns list-id` shows). A veth's `link-netnsid` names its peer's namespace
+    /// by this id. None when no id is assigned; asking never assigns one.
+    #[instrument(level = "debug", skip(self), fields(peer = "rtnetlink"), err(level = "debug"))]
+    pub fn nsid_of_pid(&mut self, pid: u32) -> Result<Option<i32>, NlError> {
+        let mut m = NsidMessage::default();
+        m.attributes.push(NsidAttribute::Pid(pid));
+        let replies = self.request(RouteNetlinkMessage::GetNsId(m), NLM_F_REQUEST, "RTM_GETNSID")?;
+        Ok(replies.iter().find_map(|r| match r {
+            RouteNetlinkMessage::NewNsId(m) => m.attributes.iter().find_map(|a| match a {
+                NsidAttribute::Id(i) if *i >= 0 => Some(*i),
+                _ => None,
+            }),
+            _ => None,
+        }))
     }
 
     fn dump(&mut self, msg: RouteNetlinkMessage, what: &'static str) -> Result<Vec<RouteNetlinkMessage>, NlError> {

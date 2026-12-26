@@ -2,11 +2,13 @@
 # as the invoking user, with their XDG dirs and theme, but can read what the kernel only shows to
 # privileged callers. Each capability and what it unlocks:
 #
-#   cap_net_admin  socket marks from sock_diag, conntrack/NAT (milestone 2), nftables ruleset
-#   cap_net_raw    packet capture (AF_PACKET) and TTL probes (milestones 2-3)
+#   cap_net_admin  socket marks from sock_diag, conntrack/NAT, SO_MARK on a marked flow's probes
+#   cap_net_raw    packet capture (AF_PACKET), TTL probes (raw sockets), ARP sweeps, and the
+#                  AF_PACKET tap that reads mDNS replies the firewall would drop
 #   cap_bpf        loading the eBPF programs (milestone 4)
 #   cap_perfmon    attaching them to tracepoints and kprobes (milestone 4)
-#   cap_sys_ptrace reading other users' /proc/<pid>/fd, to name the process behind each socket.
+#   cap_sys_ptrace reading other users' /proc/<pid>/fd and /proc/<pid>/net, to name the process
+#                  behind each socket and to see other users' network namespaces.
 #                  It also lets netpath read any process's memory; drop it from
 #                  `capabilities` to trade the names for that.
 #

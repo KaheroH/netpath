@@ -142,6 +142,8 @@ pub enum Subject {
     Socket(u64),
     /// A conntrack entry, by its original tuple.
     Conntrack(crate::conntrack::Tuple),
+    /// A probe hop: the run and the TTL.
+    Hop(u32, u8),
 }
 
 #[derive(Clone, Debug)]

@@ -60,6 +60,13 @@ impl Prefix {
     pub fn family(&self) -> Family {
         Family::of(self.addr)
     }
+    /// The address with the host bits cleared.
+    pub fn network(&self) -> IpAddr {
+        match self.addr {
+            IpAddr::V4(a) => IpAddr::V4((u32::from(a) & mask32(self.len)).into()),
+            IpAddr::V6(a) => IpAddr::V6((u128::from(a) & mask128(self.len)).into()),
+        }
+    }
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(a), IpAddr::V4(b)) => {

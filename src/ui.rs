@@ -6,6 +6,7 @@
 //! - Tables: the kernel's tables › one table's entries › the selected entry's fields.
 //! - Packets: capture scopes (all, no socket, each flow) › the scope's packets › one packet's
 //!   layers and bytes.
+//! - Hosts and Probes: see `screens`.
 //!
 //! From 150 columns all three panes show; from 100, the focused pane and its neighbour; below
 //! that, one pane at a time, with h/i (or Enter/Esc) one key away. `--layout` overrides.
@@ -37,11 +38,11 @@ use crate::{
 const THREE: u16 = 150;
 const TWO: u16 = 100;
 
-fn base() -> Style {
+pub(crate) fn base() -> Style {
     Style::new().fg(p::fg()).bg(p::bg())
 }
 
-fn block(title: impl Into<String>, focused: bool) -> Block<'static> {
+pub(crate) fn block(title: impl Into<String>, focused: bool) -> Block<'static> {
     Block::bordered()
         .border_style(Style::new().fg(if focused { p::accent() } else { p::muted() }))
         .title(Span::styled(format!(" {} ", title.into()), Style::new().fg(p::fg_bright()).add_modifier(Modifier::BOLD)))
@@ -59,7 +60,7 @@ pub fn mark_glyph(m: Mark) -> (&'static str, Color) {
     }
 }
 
-fn trunc(s: &str, w: usize) -> String {
+pub(crate) fn trunc(s: &str, w: usize) -> String {
     if s.width() <= w {
         return s.to_string();
     }
@@ -73,7 +74,7 @@ fn trunc(s: &str, w: usize) -> String {
     out + "…"
 }
 
-fn pad(s: &str, w: usize) -> String {
+pub(crate) fn pad(s: &str, w: usize) -> String {
     let t = trunc(s, w);
     let n = w.saturating_sub(t.width());
     t + &" ".repeat(n)
@@ -91,7 +92,7 @@ pub fn human_bytes(n: u64) -> String {
 }
 
 /// How many panes fit, and which ones show.
-fn panes(area: Rect, focus: usize, profile: Profile, pct: [u16; 3]) -> [Option<Rect>; 3] {
+pub(crate) fn panes(area: Rect, focus: usize, profile: Profile, pct: [u16; 3]) -> [Option<Rect>; 3] {
     let n = match profile {
         Profile::Small => 1,
         Profile::Large => 3,
@@ -135,6 +136,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             Screen::Map => draw_map(f, body, app),
             Screen::Tables => draw_tables(f, body, app),
             Screen::Packets => draw_packets(f, body, app),
+            Screen::Hosts => crate::screens::draw_hosts(f, body, app),
+            Screen::Probes => crate::screens::draw_probes(f, body, app),
         }
     }
     draw_footer(f, footer, app);
@@ -155,6 +158,8 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             format!("Tables › {}", k.get(app.kind_cur.pos).map(|x| x.1.clone()).unwrap_or_default())
         }
         Screen::Packets => "Packets".into(),
+        Screen::Hosts => format!("Hosts › {}", app.host_scopes().get(app.hscope_cur.pos).map(|s| s.1.clone()).unwrap_or_default()),
+        Screen::Probes => format!("Probes › {}", app.sel_run.and_then(|id| app.active.with(id, |r| r.label())).unwrap_or_default()),
     };
     spans.push(Span::raw(crumb));
     if let Ok(g) = app.capture.ring.lock() {
@@ -179,7 +184,13 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     spans.push(sep());
-    for (k, s, n) in [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets")] {
+    let running = app.active.running();
+    if running > 0 {
+        spans.push(sep());
+        spans.push(Span::styled(format!("sending: {running} running"), Style::new().fg(p::info())));
+    }
+    spans.push(sep());
+    for (k, s, n) in [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets"), ("5", Screen::Hosts, "Hosts"), ("6", Screen::Probes, "Probes")] {
         let st = if app.screen == s { Style::new().fg(p::bg()).bg(p::accent()) } else { Style::new().fg(p::subtle()) };
         spans.push(Span::styled(format!(" {k} {n} "), st));
     }
@@ -194,6 +205,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         let label = match inp.kind {
             InputKind::Filter => " filter: ",
             InputKind::Query => " trace (ip route get words, e.g. 1.1.1.1 tcp dport 443 mark 0x80000): ",
+            InputKind::Probe => " probe method (icmp | udp | udp PORT | tcp PORT, then optionally max TTL): ",
         };
         let line = Line::from(vec![Span::styled(label, Style::new().fg(p::accent())), Span::raw(inp.buf.clone()), Span::styled("▏", Style::new().fg(p::highlight()))]);
         Paragraph::new(line).style(base().bg(p::surface())).render(area, f.buffer_mut());
@@ -207,12 +219,15 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             spans.extend([key("t"), lbl("trace dst"), key("/"), lbl(if app.filter.is_empty() { "filter" } else { "filter*" })]);
             spans.extend([key("d"), lbl(if app.dir == Dir::Out { "dir:out" } else { "dir:in" }), key("s"), lbl(if app.hide_skipped { "skipped:hidden" } else { "skipped:shown" })]);
             spans.extend([key("a"), lbl(if app.show_listeners { "listeners:on" } else { "listeners:off" }), key("o"), lbl("open entry")]);
+            spans.extend([key("p"), lbl("probe"), key("P"), lbl("probe with…")]);
             if matches!(app.selected, Some(FlowId::Query(_))) {
                 spans.extend([key("x"), lbl("drop query")]);
             }
         }
         Screen::Map => spans.extend([key("Tab"), lbl("pane"), key("x"), lbl(if app.map_all_edges { "edges:all" } else { "edges:selected" })]),
         Screen::Tables => {}
+        Screen::Hosts => spans.extend([key("s"), lbl("sweep arp+ndp"), key("m"), lbl("mdns"), key("p"), lbl("probe"), key("P"), lbl("probe with…")]),
+        Screen::Probes => spans.extend([key("p"), lbl("run again")]),
         Screen::Packets => {
             spans.extend([key("w"), lbl("write pcap"), key("C"), lbl("clear")]);
             if !app.pkt_follow {
@@ -368,7 +383,7 @@ fn draw_stage_list(f: &mut Frame, r: Rect, app: &mut App, stages: &[Stage]) {
     }
 }
 
-fn kv_lines(fields: &[(String, String)]) -> Vec<Line<'static>> {
+pub(crate) fn kv_lines(fields: &[(String, String)]) -> Vec<Line<'static>> {
     let kw = fields.iter().map(|(k, _)| k.width()).max().unwrap_or(0).min(28);
     fields
         .iter()
@@ -597,9 +612,12 @@ pub fn map_graph(app: &App) -> MapGraph {
                 Some("FAILED" | "INCOMPLETE") => p::error(),
                 _ => p::info(),
             };
-            match o.gateway {
-                Some(g) => (format!("{g}"), health),
-                None => (format!("on-link {dev}"), health),
+            let peer = w.tailnet.as_ref().ok().and_then(|tn| tn.owner(t.query.dst)).filter(|pe| !pe.is_self);
+            match (o.gateway, peer) {
+                (Some(g), _) => (format!("{g}"), health),
+                // A tailnet peer is the next hop itself, over WireGuard: directly or via DERP.
+                (None, Some(pe)) => (format!("tailnet {} {}", pe.host, pe.path()), if pe.online == Some(false) { p::warn() } else { p::ok() }),
+                (None, None) => (format!("on-link {dev}"), health),
             }
         };
         let remote = t.query.dst.to_string();
@@ -800,6 +818,13 @@ fn draw_node_detail(f: &mut Frame, r: Rect, app: &mut App, g: &MapGraph) {
                 if raw.is_empty() {
                     raw.push(format!("no neighbour entry for {t}"));
                 }
+            }
+            if let Some(host) = n.key.strip_prefix("tailnet ").and_then(|k| k.split(' ').next())
+                && let Ok(t) = &w.tailnet
+                && let Some(pe) = t.peers.iter().find(|pe| pe.host == host)
+            {
+                raw.push(format!("tailscaled peer {} ({})", pe.host, pe.path()));
+                fields.extend(pe.fields.iter().filter(|(k, _)| matches!(k.as_str(), "DNSName" | "TailscaleIPs" | "CurAddr" | "Relay" | "Online" | "Active" | "LastHandshake" | "RxBytes" | "TxBytes")).cloned());
             }
             let tables: BTreeSet<String> = flows.iter().filter_map(|f| f.out.as_ref()?.outcome.table.map(|t| w.snap.tables.name(t))).collect();
             fields.push(("routing tables".into(), tables.into_iter().collect::<Vec<_>>().join(" ")));
@@ -1086,6 +1111,15 @@ mod tests {
             cycle_ms: 1.0,
             link_stats: Default::default(),
             conntrack: Err("ctnetlink refused: EPERM (it needs cap_net_admin)".into()),
+            // The test tables send only 100.100.100.100 through tailscale0, so the sample's
+            // laptop holds it, to have a flow whose next hop is a tailnet peer.
+            tailnet: crate::tailnet::parse(crate::tailnet::tests::SAMPLE)
+                .map(|mut t| {
+                    t.peers[0].ips.push("100.100.100.100".parse().unwrap());
+                    t
+                })
+                .map(Arc::new),
+            netns: Arc::new(crate::netns::Scan::default()),
         }
     }
 
@@ -1108,7 +1142,7 @@ mod tests {
         let mut app = App::new(tx, StatusSink::default(), flow, Profile::Auto, 100);
         app.on_msg(Msg::World(Arc::new(world())));
         for (w, h) in [(60, 12), (120, 30), (200, 50)] {
-            for scr in ['1', '2', '3', '4'] {
+            for scr in ['1', '2', '3', '4', '5', '6'] {
                 key(&mut app, scr);
                 for k in ['n', 'i', 'n', 'i', 'e', 'h'] {
                     key(&mut app, k);
@@ -1129,8 +1163,20 @@ mod tests {
         key(&mut app, '2');
         let out = screen(&mut app, 200, 30);
         println!("{out}");
-        for want in ["processes", "devices", "next hops", "remotes", "192.168.1.254"] {
+        for want in ["processes", "devices", "next hops", "remotes", "192.168.1.254", "tailnet laptop", "tailscaled peer laptop (direct"] {
             assert!(out.contains(want), "map missing {want:?}");
         }
+        // Hosts: the tailnet scope from tailscaled's status.
+        key(&mut app, '5');
+        for k in ['h', 'h', 'g', 'i'] {
+            key(&mut app, k);
+        }
+        let out = screen(&mut app, 200, 30);
+        println!("{out}");
+        for want in ["scopes", "tailnet example.github", "laptop", "direct 192.168.1.20:41641", "relay ord", "BackendState"] {
+            assert!(out.contains(want), "hosts missing {want:?}");
+        }
+        key(&mut app, '6');
+        assert!(screen(&mut app, 200, 30).contains("nothing sent yet"));
     }
 }

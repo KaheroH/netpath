@@ -1,14 +1,23 @@
 //! netpath: follow traffic through this host's network stack, in the terminal.
 
+mod active;
 mod app;
 mod capture;
 mod collect;
 mod conntrack;
+mod discover;
+mod dns;
+mod hosts;
 mod model;
 mod monitor;
+mod netns;
+mod probe;
 mod procfs;
+mod raw;
 mod rtnl;
+mod screens;
 mod sockets;
+mod tailnet;
 mod telemetry;
 mod trail;
 mod ui;
@@ -22,6 +31,10 @@ use color_eyre::eyre::{bail, eyre, Result};
 const USAGE: &str = "usage: netpath [--layout auto|small|large] [--ring PACKETS]
        netpath capture [COUNT] [--write FILE.pcap]   (COUNT packets, default 20; needs cap_net_raw)
        netpath trail DST [from SRC] [iif DEV] [oif DEV] [mark N] [uid N] [tcp|udp|icmp] [sport N] [dport N] [tos N]
+       netpath probe DST [icmp | udp [PORT] | tcp PORT] [max TTL]   (needs cap_net_raw)
+       netpath sweep DEV        (ARP and NDP on a device's link; ARP needs cap_net_raw)
+       netpath mdns DEV         (DNS-SD browse on a device's link)
+       netpath hosts            (neighbours, tailnet peers and network namespaces)
        netpath dump
        netpath screen WIDTHxHEIGHT [KEYS]   (render one frame headlessly)";
 
@@ -90,6 +103,10 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("capture") => capture_cli(&args[1..]),
+        Some("probe") => probe_cli(&args[1..]),
+        Some("sweep") => sweep_cli(&args[1..], false),
+        Some("mdns") => sweep_cli(&args[1..], true),
+        Some("hosts") => hosts_cli(),
         Some("screen") => screen(&args[1..]),
         Some("-h") | Some("--help") => {
             println!("{USAGE}");
@@ -100,7 +117,8 @@ fn main() -> Result<()> {
 }
 
 /// Render one frame headlessly after replaying keys: `netpath screen 200x50 "2i n"`. Each
-/// character is a key press; `⏎` is Enter, `⎋` Esc, `⇥` Tab.
+/// character is a key press; `⏎` is Enter, `⎋` Esc, `⇥` Tab, and `⏸` waits a second (one
+/// collector cycle), for probes and sweeps to finish.
 fn screen(args: &[String]) -> Result<()> {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
     let size = args.first().map(String::as_str).unwrap_or("200x50");
@@ -128,6 +146,15 @@ fn screen(args: &[String]) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(1100)).await;
         }
         for c in keys.chars() {
+            if c == '⏸' {
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                app.tick();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while let Ok(m) = ui_rx.try_recv() {
+                    app.on_msg(m);
+                }
+                continue;
+            }
             let code = match c {
                 '⏎' => KeyCode::Enter,
                 '⎋' => KeyCode::Esc,
@@ -193,6 +220,103 @@ fn capture_cli(args: &[String]) -> Result<()> {
         let pk: Vec<&capture::Packet> = g.packets.iter().take(count).collect();
         capture::write_pcap(&path, &pk)?;
         eprintln!("wrote {} packets to {}", pk.len(), path.display());
+    }
+    Ok(())
+}
+
+/// Probe a destination and print the hops, traceroute style.
+fn probe_cli(args: &[String]) -> Result<()> {
+    let _tel = telemetry::init("netpath-cli")?;
+    let dst = args.first().ok_or_else(|| eyre!("probe needs a destination\n{USAGE}"))?;
+    let dst: std::net::IpAddr = match dst.parse() {
+        Ok(a) => a,
+        Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(dst.as_str(), 0))
+            .map_err(|e| eyre!("resolving {dst}: {e}"))?
+            .map(|s| s.ip())
+            .min_by_key(|a| a.is_ipv6())
+            .ok_or_else(|| eyre!("{dst} has no addresses"))?,
+    };
+    let words = if args.len() > 1 { args[1..].join(" ") } else { "icmp".into() };
+    let (method, max_ttl) = active::Method::parse(&words).map_err(|e| eyre!("{e}\n{USAGE}"))?;
+    let act = active::Active::default();
+    let id = act.launch(active::Kind::Probe { dst, method, max_ttl, mark: 0, src: None }, None, telemetry::new_trace_id());
+    let r = act.join(id).ok_or_else(|| eyre!("the probe run vanished"))?;
+    emit(&format!("{}\n", r.label()));
+    for (k, v) in &r.facts {
+        emit(&format!("  {k}: {v}\n"));
+    }
+    for h in r.hops() {
+        emit(&format!("{}\n", r.hop_line(&h)));
+    }
+    if let Some(e) = r.error {
+        bail!(e);
+    }
+    Ok(())
+}
+
+/// Sweep (ARP + NDP) or browse (mDNS) one device's link and print what answered.
+fn sweep_cli(args: &[String], mdns: bool) -> Result<()> {
+    let _tel = telemetry::init("netpath-cli")?;
+    let dev = args.first().ok_or_else(|| eyre!("which device?\n{USAGE}"))?;
+    let snap = rtnl::Rtnl::open()?.snapshot(1)?;
+    let link = snap.link_by_name(dev).ok_or_else(|| eyre!("no device {dev}"))?;
+    let act = active::Active::default();
+    let tid = telemetry::new_trace_id();
+    let mut ids = vec![];
+    let v4: Vec<(std::net::Ipv4Addr, u8)> = snap.addrs.iter().filter(|a| a.ifindex == link.index && a.scope == 0).filter_map(|a| if let std::net::IpAddr::V4(v) = a.prefix.addr { Some((v, a.prefix.len)) } else { None }).collect();
+    if mdns {
+        ids.push(act.launch(active::Kind::Mdns { dev: dev.clone(), ifindex: link.index }, None, tid));
+    } else {
+        let mac: Option<[u8; 6]> = link.mac.as_deref().and_then(|m| m.split(':').map(|x| u8::from_str_radix(x, 16).ok()).collect::<Option<Vec<u8>>>()).and_then(|v| v.try_into().ok());
+        for (src, prefix) in v4 {
+            if let Some(mac) = mac {
+                ids.push(act.launch(active::Kind::Arp { dev: dev.clone(), ifindex: link.index, src, prefix, mac }, None, tid.clone()));
+            }
+        }
+        if snap.addrs.iter().any(|a| a.ifindex == link.index && a.prefix.addr.is_ipv6()) {
+            ids.push(act.launch(active::Kind::Ndp { dev: dev.clone(), ifindex: link.index }, None, tid.clone()));
+        }
+    }
+    let mut failed = None;
+    for id in ids {
+        let Some(r) = act.join(id) else { continue };
+        emit(&format!("{} ({}): sent {}, got {}\n", r.label(), r.state(), r.sent.len(), r.got.len()));
+        for f in &r.found {
+            let rtt = f.rtt.map(|d| format!("{:.3} ms", d.as_secs_f64() * 1000.0)).unwrap_or_default();
+            emit(&format!("  {:<26} {:<17} {:>11}  {}\n", f.addr.map(|a| a.to_string()).unwrap_or_default(), f.mac.as_deref().unwrap_or("-"), rtt, f.names.iter().chain(&f.services).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(e) = r.error {
+            failed = Some(e);
+        }
+    }
+    if let Some(e) = failed {
+        bail!(e);
+    }
+    Ok(())
+}
+
+fn hosts_cli() -> Result<()> {
+    let _tel = telemetry::init("netpath-cli")?;
+    let mut rt = rtnl::Rtnl::open()?;
+    let s = rt.snapshot(1)?;
+    let n = s.names();
+    s.neighs.iter().for_each(|x| println!("{}", x.ip_line(&n)));
+    match tailnet::status() {
+        Ok(t) => {
+            println!("tailnet {} ({}), via {}", t.tailnet, t.backend, t.socket);
+            for p in std::iter::once(&t.me).chain(&t.peers) {
+                let ips: Vec<String> = p.ips.iter().map(|i| i.to_string()).collect();
+                println!("  {:<20} {:<40} {:<8} {}", p.host, ips.join(" "), match p.online { Some(true) => "online", Some(false) => "offline", None => "?" }, p.path());
+            }
+        }
+        Err(e) => println!("tailnet: {e}"),
+    }
+    let scan = netns::scan(|pid| rt.nsid_of_pid(pid).ok().flatten());
+    println!("network namespaces: {} (processes unreadable: {}/{})", scan.namespaces.len(), scan.unreadable, scan.scanned);
+    for ns in &scan.namespaces {
+        let devs: Vec<String> = ns.ifaces.iter().map(|i| i.name.clone()).collect();
+        let addrs: Vec<String> = ns.addrs.iter().map(|(d, a, l)| format!("{a}/{l} {d}")).collect();
+        println!("  net:[{}] nsid {:<4} {:<40} {:>4} procs  devs {}  {}", ns.inode, ns.nsid.map(|x| x.to_string()).unwrap_or_else(|| "-".into()), ns.title(), ns.pids.len(), devs.join(","), addrs.join(" "));
     }
     Ok(())
 }

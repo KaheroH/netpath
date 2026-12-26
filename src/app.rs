@@ -1,9 +1,10 @@
-//! UI state: four screens of three panes each, all following one selection, plus the
-//! telemetry view. Rendering lives in `ui`; this module owns the cursor, history and keys, and
-//! the packet capture (started and stopped from here, on demand).
+//! UI state: six screens of three panes each, all following one selection, plus the
+//! telemetry view. Rendering lives in `ui` and `screens`; this module owns the cursor, history
+//! and keys, the packet capture, and the probes and sweeps (each started from here, on demand).
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    net::IpAddr,
     sync::{mpsc, Arc},
     time::SystemTime,
 };
@@ -12,7 +13,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tracing::{debug, info, instrument};
 
 use crate::{
+    active::{Active, Kind, Method, Run},
     capture::{Capture, Packet},
+    hosts::{Host, HostScope},
     collect::{Cmd, Flow, FlowId, Msg, World},
     conntrack::Tuple,
     model::{Family, Names},
@@ -31,6 +34,18 @@ pub enum Screen {
     Map,
     Tables,
     Packets,
+    Hosts,
+    Probes,
+}
+
+/// What a probe started from the keyboard aims at, and what it inherits from a flow.
+#[derive(Clone, Debug)]
+pub struct ProbeCtx {
+    pub dst: IpAddr,
+    pub flow: Option<FlowId>,
+    pub mark: u32,
+    pub src: Option<IpAddr>,
+    pub method: Method,
 }
 
 /// A row of the Packets screen's scope pane: everything, packets no socket claims, or a flow.
@@ -156,6 +171,8 @@ pub enum TableKind {
 pub enum InputKind {
     Filter,
     Query,
+    /// A probe method for `App::pending_probe`'s target.
+    Probe,
 }
 
 pub struct Input {
@@ -260,6 +277,24 @@ pub struct App {
     pub pkt_follow: bool,
     /// The selected packet, by capture number, so it stays put as the ring moves.
     pub pkt_sel: Option<u64>,
+
+    // Probes and sweeps.
+    pub active: Active,
+    pub pending_probe: Option<ProbeCtx>,
+
+    // Hosts screen.
+    pub hosts_focus: usize,
+    pub hscope_cur: Cursor,
+    pub host_cur: Cursor,
+    pub host_detail_cur: Cursor,
+
+    // Probes screen.
+    pub runs_focus: usize,
+    pub run_cur: Cursor,
+    /// The selected run, by id, so it stays put as new runs arrive on top.
+    pub sel_run: Option<u32>,
+    pub hop_cur: Cursor,
+    pub hop_detail_cur: Cursor,
 }
 
 impl App {
@@ -305,6 +340,17 @@ impl App {
             pkt_detail_cur: Cursor::default(),
             pkt_follow: true,
             pkt_sel: None,
+            active: Active::default(),
+            pending_probe: None,
+            hosts_focus: 0,
+            hscope_cur: Cursor::default(),
+            host_cur: Cursor::default(),
+            host_detail_cur: Cursor::default(),
+            runs_focus: 0,
+            run_cur: Cursor::default(),
+            sel_run: None,
+            hop_cur: Cursor::default(),
+            hop_detail_cur: Cursor::default(),
         }
     }
 
@@ -434,7 +480,135 @@ impl App {
             };
             v.insert(at.unwrap_or(v.len()), st);
         }
+        // Past the device: the hops the newest probe to this destination found.
+        if self.dir == Dir::Out
+            && let Some(dst) = flow_dst(f)
+        {
+            v.extend(self.active.with_all(|runs| runs.iter().find(|r| r.target() == Some(dst)).map(crate::screens::hop_stages)).unwrap_or_default());
+        }
         v
+    }
+
+    // ---- Probes and sweeps ------------------------------------------------------------------
+
+    /// A probe of the selected flow: its destination, protocol and port, mark and source.
+    fn probe_ctx_for_flow(&self) -> Option<ProbeCtx> {
+        let f = self.selected_flow()?;
+        let dst = flow_dst(f)?;
+        Some(match &f.sock {
+            Some(s) => ProbeCtx {
+                dst,
+                flow: Some(f.id),
+                mark: s.mark.unwrap_or(0),
+                src: Some(s.local.ip().to_canonical()).filter(|a| !a.is_unspecified()),
+                method: Method::for_flow(Some(s.proto.number()), s.remote.map(|r| r.port())),
+            },
+            None => {
+                let q = &f.out.as_ref()?.query;
+                ProbeCtx { dst, flow: Some(f.id), mark: q.mark, src: q.src, method: Method::for_flow(q.proto, q.dport) }
+            }
+        })
+    }
+
+    fn probe_ctx_for_host(&self) -> Option<ProbeCtx> {
+        let h = self.selected_host()?;
+        Some(ProbeCtx { dst: h.addr?, flow: None, mark: 0, src: None, method: Method::Icmp })
+    }
+
+    fn launch_probe(&mut self, ctx: ProbeCtx, method: Method, max_ttl: u8, trace_id: String) {
+        let id = self.active.launch(Kind::Probe { dst: ctx.dst, method, max_ttl, mark: ctx.mark, src: ctx.src }, ctx.flow, trace_id);
+        self.sel_run = Some(id);
+        self.hop_cur = Cursor::default();
+        self.notice = Some(format!("probe {id}: {} to {}, max TTL {max_ttl}; 6 shows every packet", method.name(), ctx.dst));
+    }
+
+    /// `p` probes with the default method, `P` asks for one first.
+    fn probe_key(&mut self, ctx: Option<ProbeCtx>, ask: bool, trace_id: String) {
+        let Some(ctx) = ctx else {
+            self.notice = Some("nothing with an address selected to probe".into());
+            return;
+        };
+        if ask {
+            self.input = Some(Input { kind: InputKind::Probe, buf: ctx.method.name().replace(" 33434+", "") });
+            self.pending_probe = Some(ctx);
+        } else {
+            let m = ctx.method;
+            debug!(method = %m.name(), dst = %ctx.dst, "probing with the default method: the flow's own protocol and port, or ICMP for a host");
+            self.launch_probe(ctx, m, 30, trace_id);
+        }
+    }
+
+    /// ARP (or mDNS) on the selected LAN scope's device, plus NDP for IPv6.
+    #[instrument(level = "info", skip(self), fields(trace_id = %trace_id))]
+    fn sweep(&mut self, mdns: bool, trace_id: String) {
+        let Some(w) = self.world.clone() else { return };
+        let Some((HostScope::Lan(ifindex), _, _)) = self.host_scopes().get(self.hscope_cur.pos).cloned() else {
+            self.notice = Some("select a lan scope to sweep".into());
+            return;
+        };
+        let Some(link) = w.snap.links.get(&ifindex) else { return };
+        let dev = link.name.clone();
+        let v4: Vec<_> = w.snap.addrs.iter().filter(|a| a.ifindex == ifindex && a.scope == 0).filter_map(|a| if let IpAddr::V4(v) = a.prefix.addr { Some((v, a.prefix.len)) } else { None }).collect();
+        let v6 = w.snap.addrs.iter().any(|a| a.ifindex == ifindex && a.prefix.addr.is_ipv6());
+        let mut started = vec![];
+        if mdns {
+            if v4.is_empty() {
+                self.notice = Some(format!("{dev} has no IPv4 address to browse mDNS from"));
+                return;
+            }
+            started.push(self.active.launch(Kind::Mdns { dev: dev.clone(), ifindex }, None, trace_id.clone()));
+        } else {
+            let mac = link.mac.as_deref().and_then(parse_mac);
+            for (src, prefix) in v4 {
+                match mac {
+                    Some(mac) => started.push(self.active.launch(Kind::Arp { dev: dev.clone(), ifindex, src, prefix, mac }, None, trace_id.clone())),
+                    None => info!(%dev, "no MAC address on the device; no ARP sweep"),
+                }
+            }
+            if v6 {
+                started.push(self.active.launch(Kind::Ndp { dev: dev.clone(), ifindex }, None, trace_id.clone()));
+            }
+        }
+        self.notice = Some(format!("{} started on {dev} (runs {}); 6 shows every packet", if mdns { "mDNS browse" } else { "sweep" }, started.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    }
+
+    // ---- Hosts ------------------------------------------------------------------------------
+
+    pub fn host_scopes(&self) -> Vec<(HostScope, String, usize)> {
+        let Some(w) = &self.world else { return vec![] };
+        self.active.with_all(|runs| crate::hosts::scopes(w, runs))
+    }
+
+    pub fn hosts_in(&self, scope: &HostScope) -> Vec<Host> {
+        let Some(w) = &self.world else { return vec![] };
+        self.active.with_all(|runs| crate::hosts::hosts(w, runs, scope))
+    }
+
+    pub fn host_scope(&self) -> Option<HostScope> {
+        self.host_scopes().get(self.hscope_cur.pos).map(|s| s.0.clone())
+    }
+
+    pub fn selected_host(&self) -> Option<Host> {
+        let s = self.host_scope()?;
+        self.hosts_in(&s).get(self.host_cur.pos).cloned()
+    }
+
+    // ---- Probes screen ----------------------------------------------------------------------
+
+    /// The selected run's position among `runs` (newest first), kept on the same run as new
+    /// ones arrive on top.
+    pub fn run_pos(&mut self, runs: &[Run]) -> usize {
+        let pos = self.sel_run.and_then(|id| runs.iter().position(|r| r.id == id)).unwrap_or(self.run_cur.pos.min(runs.len().saturating_sub(1)));
+        self.run_cur.pos = pos;
+        self.sel_run = runs.get(pos).map(|r| r.id);
+        pos
+    }
+
+    pub fn run_rows(r: &Run) -> usize {
+        match r.kind {
+            Kind::Probe { .. } => r.hops().len(),
+            _ => r.found.len(),
+        }
     }
 
     // ---- Packets ----------------------------------------------------------------------------
@@ -577,6 +751,16 @@ impl App {
     #[instrument(level = "debug", skip(self))]
     fn open_in_tables(&mut self, subject: Subject) {
         let Some(w) = self.world.clone() else { return };
+        if let Subject::Hop(run, ttl) = subject {
+            self.screen = Screen::Probes;
+            self.sel_run = Some(run);
+            let pos = self.active.with(run, |r| r.hops().iter().position(|h| h.ttl == ttl)).flatten().unwrap_or(0);
+            self.hop_cur = Cursor { pos, offset: 0 };
+            self.hop_detail_cur = Cursor::default();
+            self.runs_focus = 1;
+            info!(run, ttl, "opened the hop on the Probes screen");
+            return;
+        }
         let kind = match &subject {
             Subject::Rule(i) => w.snap.rules.get(*i).map(|r| TableKind::Rules(r.family)),
             Subject::Route(i) => w.snap.routes.get(*i).map(|r| TableKind::Routes(r.family, r.table)),
@@ -635,6 +819,8 @@ impl App {
                 self.screen = Screen::Packets;
                 self.scope_to_selection();
             }
+            KeyCode::Char('5') => self.screen = Screen::Hosts,
+            KeyCode::Char('6') => self.screen = Screen::Probes,
             KeyCode::Char('T') => self.telemetry = true,
             KeyCode::Char('r') => self.send(Cmd::Refresh { trace_id }),
             KeyCode::Char('c') => self.toggle_capture(trace_id),
@@ -643,6 +829,8 @@ impl App {
                 Screen::Map => self.map_key(key),
                 Screen::Tables => self.tables_key(key),
                 Screen::Packets => self.packets_key(key, trace_id),
+                Screen::Hosts => self.hosts_key(key, trace_id),
+                Screen::Probes => self.probes_key(key, trace_id),
             },
         }
     }
@@ -655,6 +843,7 @@ impl App {
                     self.filter.clear();
                 }
                 self.input = None;
+                self.pending_probe = None;
             }
             KeyCode::Enter => {
                 let inp = self.input.take().expect("checked above");
@@ -667,6 +856,14 @@ impl App {
                         self.send(Cmd::Query { words: inp.buf, trace_id });
                     }
                     InputKind::Query => {}
+                    InputKind::Probe => {
+                        let trace_id = new_trace_id();
+                        match (Method::parse(&inp.buf), self.pending_probe.take()) {
+                            (Ok((m, max)), Some(ctx)) => self.launch_probe(ctx, m, max, trace_id),
+                            (Err(e), _) => self.notice = Some(format!("probe: {e}")),
+                            (_, None) => {}
+                        }
+                    }
                 }
                 self.follow_selection();
             }
@@ -754,7 +951,78 @@ impl App {
                     self.open_in_tables(st.subject.clone());
                 }
             }
+            KeyCode::Char('p') => self.probe_key(self.probe_ctx_for_flow(), false, trace_id),
+            KeyCode::Char('P') => self.probe_key(self.probe_ctx_for_flow(), true, trace_id),
             _ => {}
+        }
+    }
+
+    fn hosts_key(&mut self, key: KeyEvent, trace_id: String) {
+        if let Some(d) = Self::vertical(&key) {
+            match self.hosts_focus {
+                0 => {
+                    let len = self.host_scopes().len();
+                    self.hscope_cur.step(d, len);
+                    self.host_cur = Cursor::default();
+                    self.host_detail_cur = Cursor::default();
+                }
+                1 => {
+                    let len = self.host_scope().map(|s| self.hosts_in(&s).len()).unwrap_or(0);
+                    self.host_cur.step(d, len);
+                    self.host_detail_cur = Cursor::default();
+                }
+                _ => self.host_detail_cur.step(d, 10_000),
+            }
+            return;
+        }
+        if Self::horizontal(&key, &mut self.hosts_focus) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('s') => self.sweep(false, trace_id),
+            KeyCode::Char('m') => self.sweep(true, trace_id),
+            KeyCode::Char('p') => self.probe_key(self.probe_ctx_for_host(), false, trace_id),
+            KeyCode::Char('P') => self.probe_key(self.probe_ctx_for_host(), true, trace_id),
+            _ => {}
+        }
+    }
+
+    fn probes_key(&mut self, key: KeyEvent, trace_id: String) {
+        let active = self.active.clone();
+        // Only what the keys need: ids, the selected run's row count, kind, flow and label.
+        let (ids, pos, sel) = active.with_all(|runs| {
+            let pos = self.run_pos(runs);
+            (runs.iter().map(|r| r.id).collect::<Vec<u32>>(), pos, runs.get(pos).map(|r| (Self::run_rows(r), r.kind.clone(), r.flow, r.label())))
+        });
+        if let Some(d) = Self::vertical(&key) {
+            match self.runs_focus {
+                0 => {
+                    self.run_cur.step(d, ids.len());
+                    self.sel_run = ids.get(self.run_cur.pos).copied();
+                    self.hop_cur = Cursor::default();
+                    self.hop_detail_cur = Cursor::default();
+                }
+                1 => {
+                    let len = sel.as_ref().map(|s| s.0).unwrap_or(0);
+                    self.hop_cur.step(d, len);
+                    self.hop_detail_cur = Cursor::default();
+                }
+                _ => self.hop_detail_cur.step(d, 10_000),
+            }
+            return;
+        }
+        if Self::horizontal(&key, &mut self.runs_focus) {
+            return;
+        }
+        if key.code == KeyCode::Char('p')
+            && let Some((_, kind, flow, label)) = sel
+        {
+            // Again, the same way.
+            let id = self.active.launch(kind, flow, trace_id);
+            self.sel_run = Some(id);
+            self.hop_cur = Cursor::default();
+            self.notice = Some(format!("run {id}: {label} again"));
+            debug!(pos, "re-ran the selected run");
         }
     }
 
@@ -887,6 +1155,19 @@ impl App {
 
 /// A table entry: its `ip` line, its fields, and the trail subject it corresponds to.
 pub type TableEntry = (String, Vec<(String, String)>, Subject);
+
+/// Where a flow's packets go: a socket's peer, or a query's destination.
+pub fn flow_dst(f: &Flow) -> Option<IpAddr> {
+    match &f.sock {
+        Some(s) => s.remote.map(|r| r.ip().to_canonical()),
+        None => f.out.as_ref().map(|t| t.query.dst),
+    }
+}
+
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let v: Vec<u8> = s.split(':').filter_map(|x| u8::from_str_radix(x, 16).ok()).collect();
+    v.try_into().ok()
+}
 
 /// One line of text per flow, for the filter.
 pub fn flow_text(f: &Flow, names: &Names) -> String {

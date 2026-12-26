@@ -4,6 +4,8 @@ Where does a packet from this host actually go, and why? netpath answers that in
 
 With capture on, it also records every packet's headers, and the Packets screen sorts them by the socket they belong to. NAT is followed through the conntrack entry, so a socket's packets after source NAT still count as its own.
 
+Past this host, it sends traffic only when asked: a TTL probe of a flow or host, or an ARP, NDP or mDNS sweep of a LAN. Every packet a run sends and receives is kept and shown. It also lists the LAN's neighbours, the tailnet's peers from tailscaled, and every network namespace a process is in.
+
 Every stage holds the raw entry it matched or skipped, in the format `ip(8)` prints, plus the man page or kernel source to read next. It doesn't explain the entries. It shows them.
 
 ## Running it
@@ -13,8 +15,12 @@ netpath                       # the TUI
 netpath trail 1.1.1.1 tcp dport 443 mark 0x80000   # one trail, headless (ip route get words)
 netpath --ring 200000         # the TUI, keeping up to 200000 captured packets (default 50000)
 netpath capture 20 --write x.pcap   # 20 packets, tcpdump-style, saved as a pcap
+netpath probe 1.1.1.1 tcp 443 # TTL probes, traceroute style (icmp | udp [PORT] | tcp PORT, max N)
+netpath sweep wlp10s0         # ARP and NDP on one device's link
+netpath mdns wlp10s0          # DNS-SD browse on one device's link
+netpath hosts                 # neighbours, tailnet peers, network namespaces
 netpath dump                  # every table, ip-style, plus sockets and conntrack
-netpath screen 200x50 "2i"    # render one frame after replaying keys, for debugging
+netpath screen 200x50 "2i"    # render one frame after replaying keys (⏸ waits a second), for debugging
 ```
 
 Logs go to `$XDG_STATE_HOME/netpath/logs/*.jsonl`, never the terminal. `NETPATH_LOG` takes an EnvFilter (default `info,netpath=debug`).
@@ -27,9 +33,11 @@ Each screen is three panes that read left to right, from the whole down to the p
 - `2` Map: processes › devices › next hops › remotes, with the selected node's paths drawn › that node's facts › the flows through it.
 - `3` Tables: links, addresses, rules, routes per table, neighbours, qdiscs, conntrack and the rtnetlink change log › one table › one entry's fields.
 - `4` Packets: scopes (all packets, packets no socket claims, each socket with its count) › the scope's packets, one line each in `tcpdump -i any -S` form › the selected packet's layers, each with its fields and byte range, over a hex dump coloured by layer.
+- `5` Hosts: scopes (each LAN device, the tailnet, the network namespaces) › the scope's hosts › one host's facts from each source that knows it, the probes of it and the flows to or through it.
+- `6` Probes: every run netpath started, newest first › the run's facts and its hops (or the hosts it found) › the selected row's packets, sent and received, decoded over their bytes.
 - `T` telemetry: netpath's own components and logs (flowmap).
 
-Keys are classic Colemak: `h` `n` `e` `i` (or the arrows) move left, down, up and right, `N`/`E` move a page and `g`/`G` go to the top and bottom, Enter and Esc go in and out a pane, `t` traces a typed destination (a name works too), `/` filters, `d` flips between the outbound and the reply direction, `s` hides skipped rules, `a` shows listeners, `o` opens a stage's entry on the Tables screen, `x` drops a query, `c` starts or stops the capture, `r` re-reads the tables, `q` quits. On the Packets screen the packet list follows the newest packet until you move up, and `G` follows again. `w` writes the scope's packets to `$XDG_STATE_HOME/netpath/captures/<time>-<scope>.pcap`, and `C` empties the ring.
+Keys are classic Colemak: `h` `n` `e` `i` (or the arrows) move left, down, up and right, `N`/`E` move a page and `g`/`G` go to the top and bottom, Enter and Esc go in and out a pane, `t` traces a typed destination (a name works too), `/` filters, `d` flips between the outbound and the reply direction, `s` hides skipped rules, `a` shows listeners, `o` opens a stage's entry on the Tables screen, `x` drops a query, `c` starts or stops the capture, `r` re-reads the tables, `q` quits. On the Packets screen the packet list follows the newest packet until you move up, and `G` follows again. `w` writes the scope's packets to `$XDG_STATE_HOME/netpath/captures/<time>-<scope>.pcap`, and `C` empties the ring. `p` probes the selected flow or host and `P` asks for the method first. On the Hosts screen `s` sweeps the selected LAN (ARP and NDP) and `m` browses its mDNS. On the Probes screen `p` runs the selected run again.
 
 The Flows trail of a connected socket includes a conntrack stage. Going out, it sits after the route lookup and before the next hop (LOCAL_OUT, then POST_ROUTING). Coming in, it sits after the input device and before the rules (PRE_ROUTING). The stage holds the entry's `conntrack -L` line, both tuples, status bits, timeout, mark, zone and counters. Counters and start times appear only when `net.netfilter.nf_conntrack_acct` and `nf_conntrack_timestamp` are on.
 
@@ -40,6 +48,14 @@ Capture is off until `c`. It opens one AF_PACKET socket on every interface, and 
 A packet belongs to a socket when its tuple is the socket's, in either direction, or either tuple of the socket's conntrack entry. An ICMP error belongs to the connection whose header it quotes. Unconnected sockets (a UDP listener) claim packets to or from their port. Over loopback a packet belongs to both of its sockets.
 
 Saved files are nanosecond pcap with LINKTYPE_LINUX_SLL2 headers, which keep the interface index and direction. `tcpdump -r` and Wireshark read them.
+
+## Probes and sweeps
+
+Nothing here runs until a key starts it, and each run keeps every packet it sent and received.
+
+A probe sends three packets at each TTL from 1 to 30 (`max N` changes the top), 15 ms apart, and stops raising the TTL once the destination answers. The method defaults to the flow's own: TCP SYN or UDP to its destination port, with one source port for every probe, so routers that balance load by the 5-tuple (ECMP) send every probe down the flow's path (the Paris traceroute technique). A host or a query without a port gets ICMP echo, with a padding word that keeps the checksum constant. `P` picks another: `icmp`, `udp` (classic 33434 + n), `udp PORT` or `tcp PORT`. A TCP probe is half-open: the kernel resets the SYN-ACK, since no socket is connected on that port. A probe of a marked socket carries the mark (SO_MARK), so policy routing treats it like the flow. Each responder's name comes from the system resolver (PTR). The hops also appear at the end of the flow's outbound trail. Routers rate-limit their ICMP errors (Linux's `net.ipv4.icmp_ratelimit`), so probes run back to back can find a hop silent.
+
+An ARP sweep asks for every address of the device's IPv4 subnets (up to a /22). An NDP sweep sends one echo to ff02::1. mDNS browsing runs DNS-SD in three rounds as a legacy unicast querier: service types, then instances, then the SRV, TXT and address records still missing. Its replies come from each responder's own address, which a stateful firewall's conntrack entry for the query (to 224.0.0.251) doesn't cover. With `cap_net_raw`, an AF_PACKET tap reads them before netfilter does.
 
 ## Where the data comes from
 
@@ -53,10 +69,15 @@ Saved files are nanosecond pcap with LINKTYPE_LINUX_SLL2 headers, which keep the
 | forwarding, rp_filter, linkdown handling | `/proc/sys/net/*` |
 | connection tracking and NAT | ctnetlink (NETLINK_NETFILTER, what `conntrack -L` reads) |
 | packets | AF_PACKET (packet(7)), with a classic BPF snap filter |
+| tailnet peers, their paths (direct or DERP) | tailscaled's local API, `/localapi/v0/status` (what `tailscale status --json` reads) |
+| other network namespaces | `/proc/<pid>/ns/net`, then `/proc/<pid>/net/{dev,fib_trie,if_inet6,route,ipv6_route,arp,tcp,udp}`; `RTM_GETNSID` for the id a veth's `link-netnsid` names |
+| probes | raw sockets (raw(7)): IPv4 with IP_HDRINCL, IPv6 with IPV6_CHECKSUM and IPV6_UNICAST_HOPS |
+| sweeps | AF_PACKET for ARP, an ICMPv6 ping socket for NDP, UDP to 224.0.0.251:5353 for mDNS |
+| hop names | getnameinfo(3), so whatever nsswitch and the resolver say |
 
 ## Capabilities
 
-As a normal user netpath sees most of this, but not all of it. The NixOS module (`programs.netpath.enable`) installs `/run/wrappers/bin/netpath` with `cap_net_admin,cap_net_raw,cap_bpf,cap_perfmon,cap_sys_ptrace`. The header shows which ones the running process holds. Without `cap_net_admin`, ctnetlink refuses the conntrack dump (EPERM), and the conntrack stage and table say so. Without `cap_net_raw`, `c` reports EPERM and nothing is captured. On a host without `nf_conntrack` loaded, netpath doesn't ask, since asking would make the kernel load the modules. Without `cap_net_admin`, sock_diag also omits socket marks, and the trail assumes 0 (which matters for Tailscale's own sockets, marked 0x80000). Without `cap_sys_ptrace`, a socket owned by another user shows only its uid, since reading `/proc/<pid>/fd` needs ptrace access. That capability also lets netpath read any process's memory, so `programs.netpath.capabilities` can drop it.
+As a normal user netpath sees most of this, but not all of it. The NixOS module (`programs.netpath.enable`) installs `/run/wrappers/bin/netpath` with `cap_net_admin,cap_net_raw,cap_bpf,cap_perfmon,cap_sys_ptrace`. The header shows which ones the running process holds. Without `cap_net_admin`, ctnetlink refuses the conntrack dump (EPERM), and the conntrack stage and table say so. Without `cap_net_raw`, `c` reports EPERM and nothing is captured, probes and ARP sweeps report EPERM, and mDNS reads only its UDP socket. NDP sweeps need no capability, only a group in `net.ipv4.ping_group_range`. Other namespaces are read without entering them, so their policy rules, other routing tables and nftables stay unseen (setns(2) would need `cap_sys_admin`). Another user's namespaces need `cap_sys_ptrace` to read. On a host without `nf_conntrack` loaded, netpath doesn't ask, since asking would make the kernel load the modules. Without `cap_net_admin`, sock_diag also omits socket marks, and the trail assumes 0 (which matters for Tailscale's own sockets, marked 0x80000). Without `cap_sys_ptrace`, a socket owned by another user shows only its uid, since reading `/proc/<pid>/fd` needs ptrace access. That capability also lets netpath read any process's memory, so `programs.netpath.capabilities` can drop it.
 
 ## Developing
 
@@ -64,4 +85,4 @@ As a normal user netpath sees most of this, but not all of it. The NixOS module 
 
 ## Status
 
-Milestones 1 (host stack, trails, sockets, map, tables) and 2 (packet capture, conntrack and NAT) are in. Still to come: LAN, tailnet and container discovery plus TTL probes (3); eBPF tracing through netfilter and the stack (4).
+Milestones 1 (host stack, trails, sockets, map, tables), 2 (packet capture, conntrack and NAT) and 3 (LAN, tailnet and namespace discovery, TTL probes and sweeps) are in. Still to come: eBPF tracing through netfilter and the stack (4).

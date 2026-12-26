@@ -142,7 +142,8 @@ pub fn init(prefix: &str) -> Result<Telemetry> {
 
 /// netpath's components, left to right in the direction data flows: the UI sends commands to
 /// the collector, the collector reads the kernel through the API clients, and every span with a
-/// `peer` field (rtnetlink, sock_diag, ctnetlink, af_packet, procfs, theme_file) lands in Kernel.
+/// `peer` field (rtnetlink, sock_diag, ctnetlink, af_packet, procfs, theme_file, tailscaled,
+/// network, lan, resolver) lands in the externals column.
 pub fn topology() -> flowmap::Topology {
     flowmap::Topology::new("netpath")
         .column("UI")
@@ -163,5 +164,12 @@ pub fn topology() -> flowmap::Topology {
         // peer = "ctnetlink" and "af_packet" are the kernel ends of these two.
         .node("conntrack", "ctnetlink", &["netpath::conntrack"])
         .node("capture", "packet capture", &["netpath::capture"])
+        // peer = "tailscaled": its local API over a Unix socket.
+        .node("tailnet", "tailscale local API", &["netpath::tailnet"])
+        .node("netns", "namespace scan", &["netpath::netns"])
+        // Runs the user starts; peer = "network" (probes), "lan" (sweeps), "resolver" (PTR).
+        .node("active", "active runs", &["netpath::active"])
+        .node("probe", "TTL probes", &["netpath::probe"])
+        .node("discover", "LAN sweeps", &["netpath::discover"])
         .externals("Kernel")
 }

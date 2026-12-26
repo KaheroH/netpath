@@ -16,6 +16,7 @@ use tracing::{debug, info, info_span, instrument, warn};
 use crate::{
     conntrack::{self, Conntrack, Tuple},
     model::{LinkStats, Snapshot},
+    netns, tailnet,
     monitor::Change,
     procfs::{self, Caps, Proc},
     rtnl::Rtnl,
@@ -25,6 +26,8 @@ use crate::{
 
 /// Full table re-read at least this often, even without change notifications.
 const FULL_EVERY: Duration = Duration::from_secs(30);
+/// tailscaled's status and the namespace scan are re-read this often.
+const SLOW_EVERY: Duration = Duration::from_secs(5);
 
 pub enum Cmd {
     Tick { trace_id: String },
@@ -97,6 +100,9 @@ pub struct World {
     pub link_stats: BTreeMap<u32, LinkStats>,
     /// The conntrack table, or why there is none.
     pub conntrack: Result<Arc<conntrack::Table>, String>,
+    /// tailscaled's view of the tailnet, or why there is none.
+    pub tailnet: Result<Arc<tailnet::Tailnet>, String>,
+    pub netns: Arc<netns::Scan>,
 }
 
 struct UserQuery {
@@ -129,6 +135,9 @@ struct State {
     next_query: u32,
     caps: Caps,
     ct: Result<Conntrack, String>,
+    tailnet: Result<Arc<tailnet::Tailnet>, String>,
+    netns: Arc<netns::Scan>,
+    slow_at: Option<Instant>,
 }
 
 fn run(rx: mpsc::Receiver<Cmd>, ui: UnboundedSender<Msg>, caps: Caps) -> color_eyre::Result<()> {
@@ -145,6 +154,9 @@ fn run(rx: mpsc::Receiver<Cmd>, ui: UnboundedSender<Msg>, caps: Caps) -> color_e
         next_query: 1,
         caps,
         ct: Conntrack::open(),
+        tailnet: Err("not read yet".into()),
+        netns: Arc::new(netns::Scan::default()),
+        slow_at: None,
     };
     if let Err(e) = &st.ct {
         info!(reason = %e, "no conntrack table to read; flows show the reason in their conntrack stage");
@@ -168,6 +180,7 @@ fn run(rx: mpsc::Receiver<Cmd>, ui: UnboundedSender<Msg>, caps: Caps) -> color_e
                 let span = info_span!("refresh", trace_id = %trace_id);
                 let _e = span.enter();
                 st.dirty = Some("user refresh");
+                st.slow_at = None;
                 st.cycle(&ui);
             }
             Cmd::Query { words, trace_id } => {
@@ -320,6 +333,26 @@ impl State {
             };
             flows.push(Flow { id: FlowId::Sock(s.cookie), label: None, sock: Some(s), proc_, out, inb, ct: ctx });
         }
+        if self.slow_at.is_none_or(|t| t.elapsed() >= SLOW_EVERY) {
+            self.slow_at = Some(Instant::now());
+            let had = self.tailnet.is_ok();
+            self.tailnet = tailnet::status().map(Arc::new);
+            match (&self.tailnet, had) {
+                (Err(e), true) => warn!(reason = %e, "tailscaled status stopped answering"),
+                (Ok(t), false) => info!(peers = t.peers.len(), backend = %t.backend, "tailscaled status read"),
+                _ => {}
+            }
+            // Only foreign namespaces get an RTM_GETNSID; a refusal just leaves the id unknown.
+            let rtnl = &mut self.rtnl;
+            let mut scan = netns::scan(|pid| rtnl.nsid_of_pid(pid).ok().flatten());
+            // Our own namespace's addresses come from rtnetlink, which knows every device's;
+            // /proc only places an IPv4 address by a main-table route.
+            let names = self.snap.names();
+            if let Some(me) = scan.namespaces.iter_mut().find(|n| n.host) {
+                me.addrs = self.snap.addrs.iter().map(|a| (crate::model::ifname(&names, a.ifindex), a.prefix.addr, a.prefix.len)).collect();
+            }
+            self.netns = Arc::new(scan);
+        }
         let link_stats = self.snap.links.iter().filter_map(|(i, l)| Some((*i, l.stats.clone()?))).collect();
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let span = tracing::Span::current();
@@ -335,6 +368,8 @@ impl State {
             cycle_ms: ms,
             link_stats,
             conntrack: ct,
+            tailnet: self.tailnet.clone(),
+            netns: self.netns.clone(),
         };
         let _ = ui.send(Msg::World(Arc::new(world)));
     }
