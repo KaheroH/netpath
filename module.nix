@@ -12,7 +12,7 @@
 #                  It also lets netpath read any process's memory; drop it from
 #                  `capabilities` to trade the names for that.
 #
-# netpath shows which ones it holds in its header (`caps net_admin+ …`).
+# netpath's header shows how many it holds (`caps 5/5`); Tables › netpath (this process) names them.
 self:
 { config, lib, pkgs, ... }:
 let

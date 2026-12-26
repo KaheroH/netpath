@@ -143,9 +143,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, footer, app);
 }
 
+/// One line: the screen tabs, the clock, where the cursor is, and short capture, capability
+/// and probe states. Segments drop from the right of the priority order when the line is too
+/// narrow; the details live in Tables › netpath (this process).
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let width = area.width as usize;
     let sep = || Span::styled(" │ ", Style::new().fg(p::muted()));
-    let mut spans = vec![Span::styled(" ◈ netpath", Style::new().fg(p::accent()).add_modifier(Modifier::BOLD)), sep()];
     let crumb = match app.screen {
         Screen::Flows => {
             let names = app.world.as_ref().map(|w| w.snap.names()).unwrap_or_default();
@@ -161,42 +164,67 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Screen::Hosts => format!("Hosts › {}", app.host_scopes().get(app.hscope_cur.pos).map(|s| s.1.clone()).unwrap_or_default()),
         Screen::Probes => format!("Probes › {}", app.sel_run.and_then(|id| app.active.with(id, |r| r.label())).unwrap_or_default()),
     };
-    spans.push(Span::raw(crumb));
+    const TABS: [(&str, Screen, &str); 6] = [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets"), ("5", Screen::Hosts, "Hosts"), ("6", Screen::Probes, "Probes")];
+    // Full tabs, or numbers with only the current screen named.
+    let tabs = |full: bool| -> Vec<Span<'static>> {
+        TABS.iter()
+            .map(|(k, s, n)| {
+                let on = app.screen == *s;
+                let st = if on { Style::new().fg(p::bg()).bg(p::accent()) } else { Style::new().fg(p::subtle()) };
+                Span::styled(if full || on { format!(" {k} {n} ") } else { format!(" {k} ") }, st)
+            })
+            .collect()
+    };
+    // Optional segments, most wanted first.
+    let mut optional: Vec<Vec<Span<'static>>> = vec![];
     if let Ok(g) = app.capture.ring.lock() {
-        spans.push(sep());
         let (text, c) = if g.running {
-            (format!("capture on  {} seen  {} held of {}  kernel drops {}", g.seen, g.packets.len(), g.cap, g.kernel_drops), p::ok())
-        } else if let Some(e) = &g.error {
-            (format!("capture off: {e}"), p::warn())
+            (format!("capture on {} held", g.packets.len()), p::ok())
+        } else if g.error.is_some() {
+            ("capture failed".to_string(), p::warn())
         } else {
-            (format!("capture off  {} held", g.packets.len()), p::subtle())
+            (format!("capture off {} held", g.packets.len()), p::subtle())
         };
-        spans.push(Span::styled(text, Style::new().fg(c)));
+        optional.push(vec![Span::styled(text, Style::new().fg(c))]);
     }
-    if let Some(w) = &app.world {
-        spans.push(sep());
-        let age = w.snap.taken.elapsed().map(|d| d.as_secs()).unwrap_or(0);
-        spans.push(Span::raw(format!("{} sockets  tables gen {} read {age}s ago  cycle {:.1} ms", w.flows.iter().filter(|f| f.sock.is_some()).count(), w.snap.generation, w.cycle_ms)));
-        spans.push(sep());
-        spans.push(Span::styled(format!("caps {}", w.caps.summary()), Style::new().fg(p::subtle())));
-        if w.procs_unreadable > 0 {
-            spans.push(Span::styled(format!("  /proc fds unreadable {}/{}", w.procs_unreadable, w.procs_scanned), Style::new().fg(p::subtle())));
-        }
-    }
-    spans.push(sep());
     let running = app.active.running();
     if running > 0 {
+        optional.push(vec![Span::styled(format!("sending {running}"), Style::new().fg(p::info()))]);
+    }
+    if let Some(w) = &app.world {
+        let missing = w.caps.missing();
+        // Which ones: Tables › netpath (this process).
+        let (text, c) = (format!("caps {}/5", 5 - missing.len()), if missing.is_empty() { p::subtle() } else { p::warn() });
+        optional.push(vec![Span::styled(text, Style::new().fg(c))]);
+    }
+    let brand = Span::styled(" ◈ netpath", Style::new().fg(p::accent()).add_modifier(Modifier::BOLD));
+    let clock = Span::raw(format!("{} ", Local::now().format("%H:%M:%S")));
+    let w_of = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
+    let mut tab_spans = tabs(true);
+    let fixed = |tabs: &[Span]| brand.content.width() + 3 + w_of(tabs) + 3 + clock.content.width();
+    if fixed(&tab_spans) + 20 > width {
+        tab_spans = tabs(false);
+    }
+    // Keep optional segments while the crumb still gets 20 columns.
+    let mut used = fixed(&tab_spans) + 3;
+    let mut kept = vec![];
+    for seg in optional {
+        let need = w_of(&seg) + 3;
+        if used + need + 20 <= width {
+            used += need;
+            kept.push(seg);
+        }
+    }
+    let room = width.saturating_sub(used);
+    let mut spans = vec![brand, sep(), Span::raw(pad(&crumb, room))];
+    for seg in kept {
         spans.push(sep());
-        spans.push(Span::styled(format!("sending: {running} running"), Style::new().fg(p::info())));
+        spans.extend(seg);
     }
     spans.push(sep());
-    for (k, s, n) in [("1", Screen::Flows, "Flows"), ("2", Screen::Map, "Map"), ("3", Screen::Tables, "Tables"), ("4", Screen::Packets, "Packets"), ("5", Screen::Hosts, "Hosts"), ("6", Screen::Probes, "Probes")] {
-        let st = if app.screen == s { Style::new().fg(p::bg()).bg(p::accent()) } else { Style::new().fg(p::subtle()) };
-        spans.push(Span::styled(format!(" {k} {n} "), st));
-    }
-    spans.push(Span::styled(" T telemetry ", Style::new().fg(p::subtle())));
+    spans.extend(tab_spans);
     spans.push(sep());
-    spans.push(Span::raw(Local::now().format("%H:%M:%S").to_string()));
+    spans.push(clock);
     Paragraph::new(Line::from(spans)).style(base().bg(p::surface())).render(area, f.buffer_mut());
 }
 
@@ -236,7 +264,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let running = app.capture.running();
-    spans.extend([key("c"), lbl(if running { "capture:on" } else { "capture:off" }), key("r"), lbl("re-read"), key("q"), lbl("quit")]);
+    spans.extend([key("c"), lbl(if running { "capture:on" } else { "capture:off" }), key("r"), lbl("re-read"), key("T"), lbl("telemetry"), key("q"), lbl("quit")]);
     let status = app.notice.clone().map(|n| (n, p::warn())).or_else(|| {
         app.status.get().map(|s| (format!("{} {} {}", s.at.format("%H:%M:%S"), s.level, s.text), if s.level == tracing::Level::ERROR { p::error() } else { p::warn() }))
     });

@@ -166,6 +166,8 @@ pub enum TableKind {
     Qdiscs,
     Conntrack,
     Changes,
+    /// netpath's own state: capabilities, collector, capture, probes.
+    Process,
 }
 
 pub enum InputKind {
@@ -712,6 +714,7 @@ impl App {
         v.push((TableKind::Qdiscs, "qdiscs".into(), s.qdiscs.len()));
         v.push((TableKind::Conntrack, "conntrack".into(), w.conntrack.as_ref().map(|t| t.entries.len()).unwrap_or(0)));
         v.push((TableKind::Changes, "changes (rtnetlink)".into(), self.changes.len()));
+        v.push((TableKind::Process, "netpath (this process)".into(), 4));
         v
     }
 
@@ -744,7 +747,53 @@ impl App {
                 Err(why) => vec![(why.clone(), vec![], Subject::None)],
             },
             TableKind::Changes => self.changes.iter().map(|c| change_row(c, &n, s)).collect(),
+            TableKind::Process => self.process_rows(w),
         }
+    }
+
+    /// What the header leaves out: capabilities, the collector's cycle, the capture's counters
+    /// and the runs.
+    fn process_rows(&self, w: &World) -> Vec<TableEntry> {
+        let missing = w.caps.missing();
+        let caps = (
+            format!("capabilities: {}", if missing.is_empty() { "all held".into() } else { format!("missing {}", missing.join(" ")) }),
+            w.caps.fields(),
+            Subject::None,
+        );
+        let age = w.snap.taken.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+        let socks = w.flows.iter().filter(|f| f.sock.is_some()).count();
+        let collector = (
+            format!("collector: {socks} sockets, tables generation {}, cycle {:.1} ms", w.snap.generation, w.cycle_ms),
+            vec![
+                ("sockets (sock_diag)".into(), socks.to_string()),
+                ("queries".into(), w.flows.iter().filter(|f| f.sock.is_none()).count().to_string()),
+                ("tables generation".into(), w.snap.generation.to_string()),
+                ("tables read".into(), format!("{age} s ago")),
+                ("cycle".into(), format!("{:.1} ms", w.cycle_ms)),
+                ("/proc/<pid>/fd unreadable".into(), format!("{} of {} processes", w.procs_unreadable, w.procs_scanned)),
+                ("namespaces unreadable".into(), format!("{} of {} processes", w.netns.unreadable, w.netns.scanned)),
+            ],
+            Subject::None,
+        );
+        let capture = match self.capture.ring.lock() {
+            Ok(g) => (
+                format!("capture: {}, {} held of {}", if g.running { "on" } else { "off" }, g.packets.len(), g.cap),
+                vec![
+                    ("running".into(), g.running.to_string()),
+                    ("started".into(), g.started.map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%H:%M:%S").to_string()).unwrap_or_else(|| "-".into())),
+                    ("seen".into(), g.seen.to_string()),
+                    ("held / ring size".into(), format!("{} / {}", g.packets.len(), g.cap)),
+                    ("pushed out of the ring".into(), g.evicted.to_string()),
+                    ("kernel drops (PACKET_STATISTICS)".into(), g.kernel_drops.to_string()),
+                    ("error".into(), g.error.clone().unwrap_or_else(|| "none".into())),
+                ],
+                Subject::None,
+            ),
+            Err(_) => ("capture: ring lock poisoned".into(), vec![], Subject::None),
+        };
+        let (n, running) = self.active.with_all(|r| (r.len(), r.iter().filter(|x| x.finished.is_none()).count()));
+        let runs = (format!("probes and sweeps: {n} kept, {running} running"), vec![("kept".into(), n.to_string()), ("running".into(), running.to_string())], Subject::None);
+        vec![caps, collector, capture, runs]
     }
 
     /// Jump from a trail stage to its entry on the Tables screen.

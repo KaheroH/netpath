@@ -82,6 +82,27 @@ impl Caps {
         c
     }
 
+    fn all(&self) -> [(&'static str, bool); 5] {
+        [("net_admin", self.net_admin), ("net_raw", self.net_raw), ("bpf", self.bpf), ("perfmon", self.perfmon), ("sys_ptrace", self.sys_ptrace)]
+    }
+
+    /// The capabilities netpath uses that this process doesn't hold.
+    pub fn missing(&self) -> Vec<&'static str> {
+        self.all().iter().filter(|(_, h)| !h).map(|(n, _)| *n).collect()
+    }
+
+    /// What each capability unlocks, for the Tables screen.
+    pub fn fields(&self) -> Vec<(String, String)> {
+        let what = |n: &str| match n {
+            "net_admin" => "socket marks, conntrack, SO_MARK on probes",
+            "net_raw" => "capture, probes, ARP sweeps, the mDNS tap",
+            "bpf" => "loading eBPF programs",
+            "perfmon" => "attaching them to tracepoints and kprobes",
+            _ => "other users' /proc/<pid>/fd and /proc/<pid>/net",
+        };
+        self.all().iter().map(|(n, h)| (format!("cap_{n}"), format!("{} ({})", if *h { "held" } else { "missing" }, what(n)))).collect()
+    }
+
     /// `name+` for held, `name-` for missing, in a fixed order.
     pub fn summary(&self) -> String {
         [
