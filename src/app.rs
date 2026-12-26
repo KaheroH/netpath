@@ -1,0 +1,697 @@
+//! UI state: three screens of three panes each, all following one selection, plus the
+//! telemetry view. Rendering lives in `ui`; this module owns the cursor, history and keys.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{mpsc, Arc},
+    time::SystemTime,
+};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use tracing::{debug, info, instrument};
+
+use crate::{
+    collect::{Cmd, Flow, FlowId, Msg, World},
+    model::{Family, Names},
+    monitor::{Change, Entry},
+    telemetry::{new_trace_id, StatusSink},
+    trail::{Mark, Stage, Subject},
+};
+
+/// Samples kept per series: two minutes at one per second.
+pub const HISTORY: usize = 120;
+const CHANGES: usize = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Flows,
+    Map,
+    Tables,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Auto,
+    Small,
+    Large,
+}
+
+impl std::str::FromStr for Profile {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "small" => Ok(Self::Small),
+            "large" => Ok(Self::Large),
+            o => Err(format!("--layout takes auto, small or large, not {o:?}")),
+        }
+    }
+}
+
+/// A cursor and the first visible row, kept per pane between frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cursor {
+    pub pos: usize,
+    pub offset: usize,
+}
+
+impl Cursor {
+    pub fn step(&mut self, delta: i64, len: usize) {
+        if len == 0 {
+            self.pos = 0;
+            return;
+        }
+        self.pos = (self.pos as i64 + delta).clamp(0, len as i64 - 1) as usize;
+    }
+    pub fn clamp(&mut self, len: usize) {
+        self.pos = self.pos.min(len.saturating_sub(1));
+    }
+    /// The offset for this frame, scrolling only when the cursor nears an edge.
+    pub fn scroll(&mut self, len: usize, height: usize) -> usize {
+        self.clamp(len);
+        self.offset = flowmap::scroll::offset(self.offset, self.pos, len, height);
+        self.offset
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Out,
+    In,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TableKind {
+    Links,
+    Addrs,
+    Rules(Family),
+    Routes(Family, u32),
+    Neighs(Family),
+    Qdiscs,
+    Changes,
+}
+
+pub enum InputKind {
+    Filter,
+    Query,
+}
+
+pub struct Input {
+    pub kind: InputKind,
+    pub buf: String,
+}
+
+/// Per-second rates derived from successive samples.
+#[derive(Default)]
+pub struct History {
+    pub links: HashMap<u32, VecDeque<(u64, u64)>>,
+    pub flows: HashMap<FlowId, VecDeque<(u64, u64)>>,
+    prev_links: BTreeMap<u32, (SystemTime, u64, u64)>,
+    prev_flows: HashMap<FlowId, (SystemTime, u64, u64)>,
+}
+
+fn push(series: &mut VecDeque<(u64, u64)>, v: (u64, u64)) {
+    series.push_back(v);
+    while series.len() > HISTORY {
+        series.pop_front();
+    }
+}
+
+fn rate(prev: Option<&(SystemTime, u64, u64)>, at: SystemTime, a: u64, b: u64) -> Option<(u64, u64)> {
+    let (t0, a0, b0) = prev?;
+    let dt = at.duration_since(*t0).ok()?.as_secs_f64();
+    (dt > 0.0).then(|| ((a.saturating_sub(*a0) as f64 / dt) as u64, (b.saturating_sub(*b0) as f64 / dt) as u64))
+}
+
+impl History {
+    fn record(&mut self, w: &World) {
+        for (i, s) in &w.link_stats {
+            if let Some(r) = rate(self.prev_links.get(i), w.taken, s.rx_bytes, s.tx_bytes) {
+                push(self.links.entry(*i).or_default(), r);
+            }
+            self.prev_links.insert(*i, (w.taken, s.rx_bytes, s.tx_bytes));
+        }
+        let mut live = BTreeSet::new();
+        for f in &w.flows {
+            let Some(t) = f.sock.as_ref().and_then(|s| s.tcp.as_ref()) else { continue };
+            live.insert(f.id);
+            if let Some(r) = rate(self.prev_flows.get(&f.id), w.taken, t.bytes_acked, t.bytes_received) {
+                push(self.flows.entry(f.id).or_default(), r);
+            }
+            self.prev_flows.insert(f.id, (w.taken, t.bytes_acked, t.bytes_received));
+        }
+        // Closed sockets: drop their series so memory tracks open sockets.
+        self.flows.retain(|id, _| live.contains(id));
+        self.prev_flows.retain(|id, _| live.contains(id));
+    }
+}
+
+pub struct App {
+    pub screen: Screen,
+    pub telemetry: bool,
+    pub world: Option<Arc<World>>,
+    pub hist: History,
+    pub changes: VecDeque<Change>,
+    pub profile: Profile,
+    pub status: StatusSink,
+    pub notice: Option<String>,
+    pub input: Option<Input>,
+    pub flow_view: flowmap::FlowView,
+    pub quit: bool,
+    tx: mpsc::Sender<Cmd>,
+    /// A query was submitted; select it when it first appears.
+    pending_query: bool,
+
+    // Flows screen.
+    pub flows_focus: usize,
+    pub flows_cur: Cursor,
+    pub stage_cur: Cursor,
+    pub detail_cur: Cursor,
+    pub selected: Option<FlowId>,
+    pub dir: Dir,
+    pub hide_skipped: bool,
+    pub show_listeners: bool,
+    pub filter: String,
+
+    // Map screen.
+    pub map_focus: usize,
+    pub map_col: usize,
+    pub map_rows: [Cursor; 4],
+    pub map_flows_cur: Cursor,
+    pub map_detail_cur: Cursor,
+    pub map_all_edges: bool,
+
+    // Tables screen.
+    pub tables_focus: usize,
+    pub kind_cur: Cursor,
+    pub entry_cur: Cursor,
+    pub fields_cur: Cursor,
+}
+
+impl App {
+    pub fn new(tx: mpsc::Sender<Cmd>, status: StatusSink, flow: flowmap::Flow, profile: Profile) -> Self {
+        Self {
+            screen: Screen::Flows,
+            telemetry: false,
+            world: None,
+            hist: History::default(),
+            changes: VecDeque::new(),
+            profile,
+            status,
+            notice: None,
+            input: None,
+            flow_view: flowmap::FlowView::new(flow),
+            quit: false,
+            tx,
+            pending_query: false,
+            flows_focus: 0,
+            flows_cur: Cursor::default(),
+            stage_cur: Cursor::default(),
+            detail_cur: Cursor::default(),
+            selected: None,
+            dir: Dir::Out,
+            hide_skipped: false,
+            show_listeners: false,
+            filter: String::new(),
+            map_focus: 0,
+            map_col: 0,
+            map_rows: [Cursor::default(); 4],
+            map_flows_cur: Cursor::default(),
+            map_detail_cur: Cursor::default(),
+            map_all_edges: false,
+            tables_focus: 0,
+            kind_cur: Cursor::default(),
+            entry_cur: Cursor::default(),
+            fields_cur: Cursor::default(),
+        }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        if self.tx.send(cmd).is_err() {
+            tracing::error!("collector channel closed; the screen will stop updating");
+        }
+    }
+
+    pub fn tick(&self) {
+        self.send(Cmd::Tick { trace_id: new_trace_id() });
+    }
+
+    pub fn on_msg(&mut self, m: Msg) {
+        match m {
+            Msg::World(w) => {
+                self.hist.record(&w);
+                let newest_query = w.flows.iter().filter_map(|f| if let FlowId::Query(n) = f.id { Some(n) } else { None }).max();
+                self.world = Some(w);
+                if let (true, Some(n)) = (self.pending_query, newest_query) {
+                    self.pending_query = false;
+                    self.select_flow(FlowId::Query(n));
+                    debug!(query = n, "selected the query that was just submitted");
+                } else {
+                    self.follow_selection();
+                }
+            }
+            Msg::Change(c) => {
+                self.changes.push_front(*c);
+                self.changes.truncate(CHANGES);
+            }
+            Msg::Notice(n) => {
+                self.pending_query = false;
+                self.notice = Some(n);
+            }
+        }
+    }
+
+    // ---- Flows ------------------------------------------------------------------------------
+
+    /// Flows in display order: queries first, then sockets by process and peer.
+    pub fn visible_flows(&self) -> Vec<&Flow> {
+        let Some(w) = &self.world else { return vec![] };
+        let names = w.snap.names();
+        let mut v: Vec<&Flow> = w
+            .flows
+            .iter()
+            .filter(|f| self.show_listeners || f.sock.as_ref().is_none_or(|s| !s.listening()))
+            .filter(|f| self.filter.is_empty() || flow_text(f, &names).to_lowercase().contains(&self.filter.to_lowercase()))
+            .collect();
+        v.sort_by_key(|f| {
+            let s = f.sock.as_ref();
+            (
+                matches!(f.id, FlowId::Sock(_)),
+                s.is_some_and(|s| s.listening()),
+                f.proc_.as_ref().map(|p| p.comm.clone()).unwrap_or_else(|| "~".into()),
+                s.map(|s| s.remote.map(|r| r.to_string()).unwrap_or_default()),
+                f.id,
+            )
+        });
+        v
+    }
+
+    pub fn selected_flow(&self) -> Option<&Flow> {
+        let id = self.selected?;
+        self.world.as_ref()?.flows.iter().find(|f| f.id == id)
+    }
+
+    /// Keep the cursor on the same flow when the list reorders; fall back to the same row.
+    fn follow_selection(&mut self) {
+        let ids: Vec<FlowId> = self.visible_flows().iter().map(|f| f.id).collect();
+        match self.selected.and_then(|id| ids.iter().position(|x| *x == id)) {
+            Some(p) => self.flows_cur.pos = p,
+            None => {
+                self.flows_cur.clamp(ids.len());
+                let before = self.selected;
+                self.selected = ids.get(self.flows_cur.pos).copied();
+                if before.is_some() && before != self.selected {
+                    debug!(was = ?before, now = ?self.selected, "selected flow closed; the cursor moved to the flow now on that row");
+                }
+            }
+        }
+    }
+
+    fn select_row(&mut self, pos: usize) {
+        let ids: Vec<FlowId> = self.visible_flows().iter().map(|f| f.id).collect();
+        self.flows_cur.pos = pos.min(ids.len().saturating_sub(1));
+        let new = ids.get(self.flows_cur.pos).copied();
+        if new != self.selected {
+            self.selected = new;
+            self.stage_cur = Cursor::default();
+            self.detail_cur = Cursor::default();
+        }
+    }
+
+    pub fn select_flow(&mut self, id: FlowId) {
+        self.selected = Some(id);
+        self.follow_selection();
+        self.stage_cur = Cursor::default();
+        self.detail_cur = Cursor::default();
+    }
+
+    /// The selected flow's stages for the current direction: the socket first, then the trail.
+    pub fn stages(&self) -> Vec<Stage> {
+        let Some(f) = self.selected_flow() else { return vec![] };
+        let Some(w) = &self.world else { return vec![] };
+        let mut v = vec![];
+        if let Some(s) = &f.sock {
+            v.push(crate::ui::socket_stage(s, f.proc_.as_ref(), &w.caps, &w.snap.names()));
+        }
+        let trail = match self.dir {
+            Dir::Out => f.out.as_ref(),
+            Dir::In => f.inb.as_ref(),
+        };
+        if let Some(t) = trail {
+            v.extend(t.stages.iter().filter(|s| !(self.hide_skipped && s.mark == Mark::Skip)).cloned());
+        }
+        v
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        let Some(f) = self.selected_flow() else { return 0 };
+        let t = match self.dir {
+            Dir::Out => f.out.as_ref(),
+            Dir::In => f.inb.as_ref(),
+        };
+        t.map(|t| t.stages.iter().filter(|s| s.mark == Mark::Skip).count()).unwrap_or(0)
+    }
+
+    // ---- Tables -----------------------------------------------------------------------------
+
+    pub fn table_kinds(&self) -> Vec<(TableKind, String, usize)> {
+        let Some(w) = &self.world else { return vec![] };
+        let s = &w.snap;
+        let mut v = vec![(TableKind::Links, "links".to_string(), s.links.len()), (TableKind::Addrs, "addresses".into(), s.addrs.len())];
+        for f in [Family::V4, Family::V6] {
+            v.push((TableKind::Rules(f), format!("rules {}", f.name()), s.rules.iter().filter(|r| r.family == f).count()));
+        }
+        let mut tables: BTreeMap<(Family, u32), usize> = BTreeMap::new();
+        for r in &s.routes {
+            *tables.entry((r.family, r.table)).or_default() += 1;
+        }
+        for ((f, t), n) in tables {
+            v.push((TableKind::Routes(f, t), format!("routes {} table {}", f.name(), s.tables.name(t)), n));
+        }
+        for f in [Family::V4, Family::V6] {
+            v.push((TableKind::Neighs(f), format!("neighbours {}", f.name()), s.neighs.iter().filter(|n| n.dst.is_ipv4() == (f == Family::V4)).count()));
+        }
+        v.push((TableKind::Qdiscs, "qdiscs".into(), s.qdiscs.len()));
+        v.push((TableKind::Changes, "changes (rtnetlink)".into(), self.changes.len()));
+        v
+    }
+
+    /// Entries of one table: the `ip` line, the fields, and the subject they correspond to.
+    pub fn table_entries(&self, kind: TableKind) -> Vec<TableEntry> {
+        let Some(w) = &self.world else { return vec![] };
+        let s = &w.snap;
+        let n = s.names();
+        match kind {
+            TableKind::Links => s.links.values().map(|l| (l.ip_line(&n), l.fields(&n), Subject::Link(l.index))).collect(),
+            TableKind::Addrs => s.addrs.iter().map(|a| (a.ip_line(&n), a.fields(&n), Subject::None)).collect(),
+            TableKind::Rules(f) => s.rules.iter().enumerate().filter(|(_, r)| r.family == f).map(|(i, r)| (r.ip_line(&s.tables), r.fields(&s.tables), Subject::Rule(i))).collect(),
+            TableKind::Routes(f, t) => s
+                .routes
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.family == f && r.table == t)
+                .map(|(i, r)| (r.ip_line(&n, &s.tables), r.fields(&n, &s.tables), Subject::Route(i)))
+                .collect(),
+            TableKind::Neighs(f) => s
+                .neighs
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| x.dst.is_ipv4() == (f == Family::V4))
+                .map(|(i, x)| (x.ip_line(&n), x.fields(&n), Subject::Neigh(i)))
+                .collect(),
+            TableKind::Qdiscs => s.qdiscs.iter().map(|q| (q.ip_line(&n), q.fields(&n), Subject::None)).collect(),
+            TableKind::Changes => self.changes.iter().map(|c| change_row(c, &n, s)).collect(),
+        }
+    }
+
+    /// Jump from a trail stage to its entry on the Tables screen.
+    #[instrument(level = "debug", skip(self))]
+    fn open_in_tables(&mut self, subject: Subject) {
+        let Some(w) = self.world.clone() else { return };
+        let kind = match &subject {
+            Subject::Rule(i) => w.snap.rules.get(*i).map(|r| TableKind::Rules(r.family)),
+            Subject::Route(i) => w.snap.routes.get(*i).map(|r| TableKind::Routes(r.family, r.table)),
+            Subject::Neigh(i) => w.snap.neighs.get(*i).map(|n| TableKind::Neighs(Family::of(n.dst))),
+            Subject::Link(_) => Some(TableKind::Links),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            debug!("this stage has no table entry to open");
+            return;
+        };
+        let kinds = self.table_kinds();
+        let Some(k) = kinds.iter().position(|(k, _, _)| *k == kind) else { return };
+        let entries = self.table_entries(kind);
+        let e = entries.iter().position(|(_, _, s)| *s == subject).unwrap_or(0);
+        self.screen = Screen::Tables;
+        self.kind_cur.pos = k;
+        self.entry_cur.pos = e;
+        self.fields_cur = Cursor::default();
+        self.tables_focus = 1;
+        info!(?kind, entry = e, "opened the stage's entry on the Tables screen");
+    }
+
+    // ---- Keys -------------------------------------------------------------------------------
+
+    pub fn on_event(&mut self, ev: Event) {
+        let Event::Key(key) = ev else { return };
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.input.is_some() {
+            self.on_input_key(key);
+            return;
+        }
+        if self.telemetry {
+            if !self.flow_view.handle_key(key) && matches!(key.code, KeyCode::Esc | KeyCode::Char('T') | KeyCode::Char('q')) {
+                self.telemetry = false;
+            }
+            return;
+        }
+        let trace_id = new_trace_id();
+        let span = tracing::debug_span!("key", trace_id = %trace_id, key = ?key.code, screen = ?self.screen);
+        let _e = span.enter();
+        self.notice = None;
+        match key.code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('1') => self.screen = Screen::Flows,
+            KeyCode::Char('2') => self.screen = Screen::Map,
+            KeyCode::Char('3') => self.screen = Screen::Tables,
+            KeyCode::Char('T') => self.telemetry = true,
+            KeyCode::Char('r') => self.send(Cmd::Refresh { trace_id }),
+            _ => match self.screen {
+                Screen::Flows => self.flows_key(key, trace_id),
+                Screen::Map => self.map_key(key),
+                Screen::Tables => self.tables_key(key),
+            },
+        }
+    }
+
+    fn on_input_key(&mut self, key: KeyEvent) {
+        let Some(inp) = self.input.as_mut() else { return };
+        match key.code {
+            KeyCode::Esc => {
+                if matches!(inp.kind, InputKind::Filter) {
+                    self.filter.clear();
+                }
+                self.input = None;
+            }
+            KeyCode::Enter => {
+                let inp = self.input.take().expect("checked above");
+                match inp.kind {
+                    InputKind::Filter => self.filter = inp.buf,
+                    InputKind::Query if !inp.buf.trim().is_empty() => {
+                        let trace_id = new_trace_id();
+                        info!(trace_id = %trace_id, words = %inp.buf, "query submitted");
+                        self.pending_query = true;
+                        self.send(Cmd::Query { words: inp.buf, trace_id });
+                    }
+                    InputKind::Query => {}
+                }
+                self.follow_selection();
+            }
+            KeyCode::Backspace => {
+                inp.buf.pop();
+                if matches!(inp.kind, InputKind::Filter) {
+                    self.filter = inp.buf.clone();
+                }
+            }
+            KeyCode::Char(c) => {
+                inp.buf.push(c);
+                if matches!(inp.kind, InputKind::Filter) {
+                    self.filter = inp.buf.clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn vertical(key: &KeyEvent) -> Option<i64> {
+        Some(match key.code {
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::PageDown | KeyCode::Char('J') => 20,
+            KeyCode::PageUp | KeyCode::Char('K') => -20,
+            KeyCode::Home | KeyCode::Char('g') => i64::MIN / 2,
+            KeyCode::End | KeyCode::Char('G') => i64::MAX / 2,
+            _ => return None,
+        })
+    }
+
+    /// h/l, arrows, Tab, Enter and Esc move the focus between three panes.
+    fn horizontal(key: &KeyEvent, focus: &mut usize) -> bool {
+        match key.code {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc | KeyCode::BackTab => *focus = focus.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter | KeyCode::Tab => *focus = (*focus + 1).min(2),
+            _ => return false,
+        }
+        true
+    }
+
+    fn flows_key(&mut self, key: KeyEvent, trace_id: String) {
+        if let Some(d) = Self::vertical(&key) {
+            match self.flows_focus {
+                0 => {
+                    let len = self.visible_flows().len();
+                    let mut c = self.flows_cur;
+                    c.step(d, len);
+                    self.select_row(c.pos);
+                }
+                1 => {
+                    let len = self.stages().len();
+                    self.stage_cur.step(d, len);
+                    self.detail_cur = Cursor::default();
+                }
+                _ => self.detail_cur.step(d, 10_000),
+            }
+            return;
+        }
+        if Self::horizontal(&key, &mut self.flows_focus) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('/') => self.input = Some(Input { kind: InputKind::Filter, buf: self.filter.clone() }),
+            KeyCode::Char('t') => self.input = Some(Input { kind: InputKind::Query, buf: String::new() }),
+            KeyCode::Char('d') => {
+                self.dir = if self.dir == Dir::Out { Dir::In } else { Dir::Out };
+                self.stage_cur = Cursor::default();
+                debug!(dir = ?self.dir, "trail direction switched");
+            }
+            KeyCode::Char('s') => self.hide_skipped = !self.hide_skipped,
+            KeyCode::Char('a') => {
+                self.show_listeners = !self.show_listeners;
+                self.follow_selection();
+            }
+            KeyCode::Char('x') => {
+                if let Some(FlowId::Query(id)) = self.selected {
+                    self.send(Cmd::DropQuery { id, trace_id });
+                }
+            }
+            KeyCode::Char('o') => {
+                let stages = self.stages();
+                if let Some(st) = stages.get(self.stage_cur.pos) {
+                    self.open_in_tables(st.subject.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn map_key(&mut self, key: KeyEvent) {
+        let graph = crate::ui::map_graph(self);
+        if let Some(d) = Self::vertical(&key) {
+            match self.map_focus {
+                0 => {
+                    let len = graph.columns[self.map_col].len();
+                    self.map_rows[self.map_col].step(d, len);
+                    self.map_flows_cur = Cursor::default();
+                    self.map_detail_cur = Cursor::default();
+                }
+                1 => self.map_detail_cur.step(d, 10_000),
+                _ => {
+                    let len = graph.selected_flows(self).len();
+                    self.map_flows_cur.step(d, len);
+                }
+            }
+            return;
+        }
+        if self.map_focus == 0 {
+            let to = match key.code {
+                KeyCode::Left | KeyCode::Char('h') => Some(self.map_col.saturating_sub(1)),
+                KeyCode::Right | KeyCode::Char('l') => Some((self.map_col + 1).min(3)),
+                _ => None,
+            };
+            if let Some(to) = to {
+                // Land on the first node in the new column that shares a flow with the old one.
+                let sel: BTreeSet<FlowId> = graph.selected_flows(self).into_iter().collect();
+                if let Some(row) = graph.columns[to].iter().position(|n| n.flows.iter().any(|f| sel.contains(f))) {
+                    self.map_rows[to].pos = row;
+                }
+                self.map_col = to;
+                self.map_flows_cur = Cursor::default();
+                self.map_detail_cur = Cursor::default();
+                return;
+            }
+        }
+        match key.code {
+            KeyCode::Tab | KeyCode::Char('i') => self.map_focus = (self.map_focus + 1) % 3,
+            KeyCode::BackTab => self.map_focus = (self.map_focus + 2) % 3,
+            KeyCode::Esc => self.map_focus = self.map_focus.saturating_sub(1),
+            KeyCode::Char('x') => self.map_all_edges = !self.map_all_edges,
+            KeyCode::Enter if self.map_focus == 2 => {
+                let flows = graph.selected_flows(self);
+                if let Some(id) = flows.get(self.map_flows_cur.pos) {
+                    let id = *id;
+                    self.screen = Screen::Flows;
+                    self.flows_focus = 1;
+                    self.select_flow(id);
+                    info!(flow = ?id, "opened a map flow on the Flows screen");
+                }
+            }
+            KeyCode::Enter => self.map_focus = (self.map_focus + 1).min(2),
+            _ => {}
+        }
+    }
+
+    fn tables_key(&mut self, key: KeyEvent) {
+        if let Some(d) = Self::vertical(&key) {
+            match self.tables_focus {
+                0 => {
+                    let len = self.table_kinds().len();
+                    self.kind_cur.step(d, len);
+                    self.entry_cur = Cursor::default();
+                    self.fields_cur = Cursor::default();
+                }
+                1 => {
+                    let kinds = self.table_kinds();
+                    let len = kinds.get(self.kind_cur.pos).map(|(k, _, _)| self.table_entries(*k).len()).unwrap_or(0);
+                    self.entry_cur.step(d, len);
+                    self.fields_cur = Cursor::default();
+                }
+                _ => self.fields_cur.step(d, 10_000),
+            }
+            return;
+        }
+        Self::horizontal(&key, &mut self.tables_focus);
+    }
+}
+
+/// A table entry: its `ip` line, its fields, and the trail subject it corresponds to.
+pub type TableEntry = (String, Vec<(String, String)>, Subject);
+
+/// One line of text per flow, for the filter.
+pub fn flow_text(f: &Flow, names: &Names) -> String {
+    let mut s = String::new();
+    if let Some(l) = &f.label {
+        s += l;
+    }
+    if let Some(k) = &f.sock {
+        s += &format!(" {} {} {} {}", k.proto.name(), k.state, k.local, k.remote.map(|r| r.to_string()).unwrap_or_default());
+    }
+    if let Some(p) = &f.proc_ {
+        s += &format!(" {} {}", p.comm, p.pid);
+    }
+    if let Some(o) = f.out.as_ref().and_then(|t| t.outcome.oif) {
+        s += &format!(" {}", crate::model::ifname(names, o));
+    }
+    s
+}
+
+fn change_row(c: &Change, n: &Names, s: &crate::model::Snapshot) -> TableEntry {
+    let at = chrono::DateTime::<chrono::Local>::from(c.at).format("%H:%M:%S%.3f").to_string();
+    let (line, mut fields) = match &c.entry {
+        Entry::Link(l) => (l.ip_line(n), l.fields(n)),
+        Entry::Addr(a) => (a.ip_line(n), a.fields(n)),
+        Entry::Route(r) => (r.ip_line(n, &s.tables), r.fields(n, &s.tables)),
+        Entry::Rule(r) => (r.ip_line(&s.tables), r.fields(&s.tables)),
+        Entry::Neigh(x) => (x.ip_line(n), x.fields(n)),
+        Entry::Qdisc(q) => (q.ip_line(n), q.fields(n)),
+    };
+    fields.insert(0, ("at".into(), at.clone()));
+    fields.insert(1, ("message".into(), format!("RTM_{}{}", c.op.to_uppercase(), c.entry.kind().to_uppercase())));
+    (format!("{at} {:<3} {:<9} {line}", c.op, c.entry.kind()), fields, Subject::None)
+}

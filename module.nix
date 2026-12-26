@@ -1,0 +1,49 @@
+# NixOS module: installs netpath as a capability wrapper (/run/wrappers/bin/netpath), so it runs
+# as the invoking user, with their XDG dirs and theme, but can read what the kernel only shows to
+# privileged callers. Each capability and what it unlocks:
+#
+#   cap_net_admin  socket marks from sock_diag, conntrack/NAT (milestone 2), nftables ruleset
+#   cap_net_raw    packet capture (AF_PACKET) and TTL probes (milestones 2-3)
+#   cap_bpf        loading the eBPF programs (milestone 4)
+#   cap_perfmon    attaching them to tracepoints and kprobes (milestone 4)
+#   cap_sys_ptrace reading other users' /proc/<pid>/fd, to name the process behind each socket.
+#                  It also lets netpath read any process's memory; drop it from
+#                  `capabilities` to trade the names for that.
+#
+# netpath shows which ones it holds in its header (`caps net_admin+ …`).
+self:
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.programs.netpath;
+in
+{
+  options.programs.netpath = {
+    enable = lib.mkEnableOption "netpath, with a capability wrapper";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "netpath.packages.\${system}.default";
+      description = "The netpath package the wrapper runs.";
+    };
+
+    capabilities = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "cap_net_admin" "cap_net_raw" "cap_bpf" "cap_perfmon" "cap_sys_ptrace" ];
+      description = ''
+        Capabilities the wrapper grants (see capabilities(7)). Without cap_sys_ptrace, sockets
+        owned by other users show only their uid.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    security.wrappers.netpath = {
+      source = lib.getExe cfg.package;
+      owner = "root";
+      group = "root";
+      capabilities = "${lib.concatStringsSep "," cfg.capabilities}+ep";
+      permissions = "u+rx,g+x,o+x";
+    };
+  };
+}
