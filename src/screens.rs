@@ -146,7 +146,7 @@ fn list(f: &mut Frame, r: Rect, title: String, focused: bool, rows: &[(String, r
     for (i, (text, fg)) in rows.iter().enumerate().skip(off).take(inner.height as usize) {
         let mut st = Style::new().fg(*fg);
         if i == cur.pos {
-            st = st.bg(p::selection());
+            st = st.patch(palette::tui::chrome::selected(true));
         }
         f.buffer_mut().set_string(inner.x, inner.y + (i - off) as u16, pad(text, inner.width as usize), st);
     }

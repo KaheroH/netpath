@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::Local;
-use palette::tui as p;
+use palette::tui::{self as p, chrome};
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
@@ -39,14 +39,11 @@ const THREE: u16 = 150;
 const TWO: u16 = 100;
 
 pub(crate) fn base() -> Style {
-    Style::new().fg(p::fg()).bg(p::bg())
+    chrome::base()
 }
 
 pub(crate) fn block(title: impl Into<String>, focused: bool) -> Block<'static> {
-    Block::bordered()
-        .border_style(Style::new().fg(if focused { p::accent() } else { p::muted() }))
-        .title(Span::styled(format!(" {} ", title.into()), Style::new().fg(p::fg_bright()).add_modifier(Modifier::BOLD)))
-        .style(base())
+    chrome::block(chrome::title(title.into()), focused)
 }
 
 pub fn mark_glyph(m: Mark) -> (&'static str, Color) {
@@ -121,12 +118,11 @@ pub(crate) fn panes(area: Rect, focus: usize, profile: Profile, pct: [u16; 3]) -
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    Block::new().style(base()).render(area, f.buffer_mut());
     if app.telemetry {
         app.flow_view.render(f, area);
         return;
     }
-    let [header, body, footer] = Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let [header, body, footer] = chrome::frame(f, area);
     draw_header(f, header, app);
     if app.world.is_none() {
         Paragraph::new("reading the kernel tables…").style(base().fg(p::muted())).render(body, f.buffer_mut());
@@ -149,7 +145,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 /// narrow; the details live in Tables › netpath (this process).
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let width = area.width as usize;
-    let sep = || Span::styled(" │ ", Style::new().fg(p::muted()));
+    let sep = chrome::sep;
     let crumb = match app.screen {
         Screen::Flows => {
             let names = app.world.as_ref().map(|w| w.snap.names()).unwrap_or_default();
@@ -211,7 +207,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         let (text, c) = (format!("caps {}/5", 5 - missing.len()), if missing.is_empty() { p::subtle() } else { p::warn() });
         optional.push(vec![Span::styled(text, Style::new().fg(c))]);
     }
-    let brand = Span::styled(" ◈ netpath", Style::new().fg(p::accent()).add_modifier(Modifier::BOLD));
+    let brand = chrome::app_name("netpath");
     let clock = Span::raw(format!("{} ", Local::now().format("%H:%M:%S")));
     let w_of = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
     let mut tab_spans = tabs(true);
@@ -239,7 +235,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     spans.extend(tab_spans);
     spans.push(sep());
     spans.push(clock);
-    Paragraph::new(Line::from(spans)).style(base().bg(p::surface())).render(area, f.buffer_mut());
+    chrome::bar(Line::from(spans)).render(area, f.buffer_mut());
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
@@ -250,12 +246,21 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             InputKind::Probe => " probe method (icmp | udp | udp PORT | tcp PORT, then optionally max TTL): ",
         };
         let line = Line::from(vec![Span::styled(label, Style::new().fg(p::accent())), Span::raw(inp.buf.clone()), Span::styled("▏", Style::new().fg(p::highlight()))]);
-        Paragraph::new(line).style(base().bg(p::surface())).render(area, f.buffer_mut());
+        chrome::bar(line).render(area, f.buffer_mut());
         return;
     }
-    let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(p::bg()).bg(p::subtle()));
-    let lbl = |t: &str| Span::raw(format!(" {t}  "));
-    let mut spans = vec![key("hnei"), lbl("move"), key("⏎/Esc"), lbl("in/out")];
+    // A recent warning or error replaces the hints, as in every TUI's footer.
+    if let Some(n) = &app.notice {
+        chrome::bar(Line::from(Span::styled(format!(" {n}"), Style::new().fg(p::warn())))).render(area, f.buffer_mut());
+        return;
+    }
+    if let Some(s) = app.status.get().filter(|s| (Local::now() - s.at).num_seconds() < chrome::PROBLEM_SECS as i64) {
+        chrome::bar(chrome::problem(&s.at.format("%H:%M:%S").to_string(), s.level, s.text)).render(area, f.buffer_mut());
+        return;
+    }
+    let key = |k: &str| Span::styled(format!("{k} "), Style::new().fg(p::subtle()));
+    let lbl = |t: &str| Span::styled(format!("{t}  "), Style::new().fg(p::subtle()));
+    let mut spans = vec![Span::raw(" "), key("hnei"), lbl("move"), key("⏎/Esc"), lbl("in/out")];
     match app.screen {
         Screen::Flows => {
             spans.extend([key("t"), lbl("trace dst"), key("/"), lbl(if app.filter.is_empty() { "filter" } else { "filter*" })]);
@@ -282,13 +287,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     }
     let running = app.capture.running();
     spans.extend([key("c"), lbl(if running { "capture:on" } else { "capture:off" }), key("r"), lbl("re-read"), key("T"), lbl("telemetry"), key("q"), lbl("quit")]);
-    let status = app.notice.clone().map(|n| (n, p::warn())).or_else(|| {
-        app.status.get().map(|s| (format!("{} {} {}", s.at.format("%H:%M:%S"), s.level, s.text), if s.level == tracing::Level::ERROR { p::error() } else { p::warn() }))
-    });
-    if let Some((text, c)) = status {
-        spans.push(Span::styled(format!(" {text}"), Style::new().fg(c)));
-    }
-    Paragraph::new(Line::from(spans)).style(base().bg(p::surface())).render(area, f.buffer_mut());
+    chrome::bar(Line::from(spans)).render(area, f.buffer_mut());
 }
 
 // ---- Flows ----------------------------------------------------------------------------------
@@ -381,7 +380,7 @@ fn draw_flow_list(f: &mut Frame, r: Rect, app: &mut App, names: &Names) {
         let sel = i == app.flows_cur.pos;
         let mut st = Style::new().fg(if fl.sock.is_none() { p::highlight() } else { p::fg() });
         if sel {
-            st = st.bg(p::selection());
+            st = st.patch(chrome::selected(focused));
             if focused {
                 st = st.add_modifier(Modifier::BOLD);
             }
@@ -420,7 +419,7 @@ fn draw_stage_list(f: &mut Frame, r: Rect, app: &mut App, stages: &[Stage]) {
         let fg = if st.mark == Mark::Skip { p::muted() } else { p::fg() };
         let mut style = Style::new().fg(fg);
         if sel {
-            style = style.bg(p::selection());
+            style = style.patch(chrome::selected(focused));
         }
         let text = format!("  {} {}", pad(&st.title, 17), st.result);
         f.buffer_mut().set_string(inner.x, y, pad(&text, w), style);
@@ -755,7 +754,7 @@ fn draw_graph(f: &mut Frame, r: Rect, app: &mut App, g: &MapGraph) {
             let rel = related(n);
             let mut st = Style::new().fg(if rel { p::fg_bright() } else { p::muted() });
             if is_sel {
-                st = st.bg(p::selection()).add_modifier(Modifier::BOLD);
+                st = st.patch(chrome::selected(focused));
             }
             let count = format!(" {}", n.flows.len());
             let label = pad(&n.key, (cw as usize).saturating_sub(2 + count.len()));
@@ -908,7 +907,7 @@ fn draw_node_flows(f: &mut Frame, r: Rect, app: &mut App, g: &MapGraph) {
         let y = inner.y + (i - off) as u16;
         let mut st = Style::new().fg(p::fg());
         if i == app.map_flows_cur.pos {
-            st = st.bg(p::selection());
+            st = st.patch(chrome::selected(focused));
         }
         f.buffer_mut().set_string(inner.x, y, pad(&short_flow(fl, &names), inner.width as usize), st);
     }
@@ -971,7 +970,7 @@ fn draw_packets(f: &mut Frame, area: Rect, app: &mut App) {
             let n = format!(" {n}");
             let mut st = Style::new().fg(fg);
             if i == app.scope_cur.pos {
-                st = st.bg(p::selection());
+                st = st.patch(chrome::selected(true));
             }
             f.buffer_mut().set_string(inner.x, y, format!("{}{n}", pad(&label, w.saturating_sub(n.len()))), st);
         }
@@ -997,7 +996,7 @@ fn draw_packets(f: &mut Frame, area: Rect, app: &mut App) {
             };
             let mut st = Style::new().fg(fg);
             if i == app.pkt_cur.pos {
-                st = st.bg(p::selection());
+                st = st.patch(chrome::selected(true));
             }
             f.buffer_mut().set_string(inner.x, y, pad(&packet_line(pk, &names), inner.width as usize), st);
         }
@@ -1068,7 +1067,7 @@ fn draw_tables(f: &mut Frame, area: Rect, app: &mut App) {
             let y = inner.y + (i - off) as u16;
             let mut st = Style::new().fg(p::fg());
             if i == app.kind_cur.pos {
-                st = st.bg(p::selection());
+                st = st.patch(chrome::selected(true));
             }
             let count = format!(" {n}");
             f.buffer_mut().set_string(inner.x, y, format!("{}{count}", pad(name, (inner.width as usize).saturating_sub(count.len()))), st);
@@ -1086,7 +1085,7 @@ fn draw_tables(f: &mut Frame, area: Rect, app: &mut App) {
             let y = inner.y + (i - off) as u16;
             let mut st = Style::new().fg(p::fg());
             if i == app.entry_cur.pos {
-                st = st.bg(p::selection());
+                st = st.patch(chrome::selected(true));
             }
             f.buffer_mut().set_string(inner.x, y, pad(&line.replace('\t', " "), inner.width as usize), st);
         }
